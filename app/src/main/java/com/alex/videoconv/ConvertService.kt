@@ -215,7 +215,6 @@ class ConvertService : Service() {
         if (j.enc == 3) {
             if (j.mime != MimeTypes.VIDEO_AV1) { fail(j, "libaom chỉ mã hoá AV1. Hãy chọn codec AV1 hoặc đổi bộ mã hoá."); return }
             if (!AomNative.available()) { fail(j, "Không nạp được libaom trên máy này (cần chip arm64)."); return }
-            if (Build.VERSION.SDK_INT < 34) { fail(j, "Ghi AV1 vào MP4 cần Android 14 trở lên."); return }
         }
         if (j.enc == 1 && info.hw.isEmpty()) { fail(j, "Máy không có encoder phần cứng cho $cn. Hãy đổi sang Tự động hoặc Phần mềm."); return }
         if (j.enc == 2 && info.sw.isEmpty()) { fail(j, "Máy không có encoder phần mềm cho $cn. Hãy đổi sang Tự động hoặc Phần cứng."); return }
@@ -294,6 +293,7 @@ class ConvertService : Service() {
         val t = Transformer.Builder(this)
             .setVideoMimeType(j.mime)
             .setEncoderFactory(enc)
+            .apply { if (j.enc == 3) setMuxerFactory(InAppMp4Muxer.Factory()) }
             .addListener(object : Transformer.Listener {
                 override fun onCompleted(c: Composition, r: ExportResult) {
                     if (runId != my) return

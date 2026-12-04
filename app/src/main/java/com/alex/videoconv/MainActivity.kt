@@ -370,7 +370,7 @@ class MainActivity : ComponentActivity() {
         line(hwTv, "Phần cứng", info.hw); line(swTv, "Phần mềm", info.sw)
         aomTv?.let {
             if (codecs[codecIdx].second != MimeTypes.VIDEO_AV1) { it.text = "libaom: chỉ dùng cho AV1"; it.setTextColor(cMu) }
-            else if (!AomNative.available() || android.os.Build.VERSION.SDK_INT < 34) { it.text = "libaom: ✗ cần arm64 + Android 14+"; it.setTextColor(cEr) }
+            else if (!AomNative.available()) { it.text = "libaom: ✗ cần chip arm64"; it.setTextColor(cEr) }
             else { it.text = "libaom: ✓ AV1 bằng CPU (chậm hơn, nén tốt hơn)"; it.setTextColor(cOk) }
         }
     }
