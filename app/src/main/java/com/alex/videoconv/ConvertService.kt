@@ -293,7 +293,7 @@ class ConvertService : Service() {
         val t = Transformer.Builder(this)
             .setVideoMimeType(j.mime)
             .setEncoderFactory(enc)
-            .apply { if (j.enc == 3) setMuxerFactory(InAppMp4Muxer.Factory()) }
+            .apply { if (j.enc == 3) { setMuxerFactory(InAppMp4Muxer.Factory()); setMaxDelayBetweenMuxerSamplesMs(androidx.media3.common.C.TIME_UNSET) } }
             .addListener(object : Transformer.Listener {
                 override fun onCompleted(c: Composition, r: ExportResult) {
                     if (runId != my) return
