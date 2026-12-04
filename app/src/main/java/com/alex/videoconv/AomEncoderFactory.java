@@ -119,6 +119,7 @@ public final class AomEncoderFactory implements Codec.EncoderFactory {
 
         @Override public Format getConfigurationFormat() { return cfgFormat; }
         @Override public String getName() { return "libaom"; }
+        @Override public Format getInputFormat() { return cfgFormat; }
         public int getMaxPendingFrameCount() { return Integer.MAX_VALUE; }
         @Override public Surface getInputSurface() { return reader.getSurface(); }
 
