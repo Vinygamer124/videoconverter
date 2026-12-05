@@ -43,13 +43,17 @@ class Job(
     var fps = 0.0               // giới hạn FPS, 0 = giữ FPS gốc
     var srcFps = 0.0; var srcW = 0; var srcH = 0; var srcVideoBps = 0.0   // thông tin video gốc
     var keepTime = true
+    var sameDir = false         // lưu cùng thư mục với video gốc (cần quyền toàn bộ file)
+    var autoMbps = true         // mỗi video tự đo và chọn Mbps riêng
+    var hasAudio = false; var tries = 0; var brMbps = 0.0
+    @Volatile var verifying = false
     var tCreate = 0L; var tMod = 0L
     var savePct = 0; var saveEta = -1.0; var saveSpeed = 0.0
     val eta = Eta()
     val szp = SizePred()
     @Volatile var thumb: Bitmap? = null
     fun reset() {
-        state = St.WAIT; progress = 0; msg = ""
+        state = St.WAIT; progress = 0; msg = ""; tries = 0; verifying = false
         savePct = 0; saveEta = -1.0; saveSpeed = 0.0
         eta.reset(SystemClock.elapsedRealtime()); szp.reset(estBytes)
     }
@@ -75,6 +79,9 @@ class ConvertService : Service() {
     private var current: Job? = null
     private var transformer: Transformer? = null
     private var tmpFile: File? = null
+    private var fileTmp: File? = null      // file tạm ghi thẳng trong thư mục đích (chế độ toàn bộ file)
+    private var fileFin: File? = null
+    private var forceSw = false
     private var pfd: ParcelFileDescriptor? = null
     private var target: Uri? = null
     private var direct = false
@@ -126,8 +133,9 @@ class ConvertService : Service() {
         if (j.wallStart > 0) b.setUsesChronometer(true).setWhen(j.wallStart).setShowWhen(true)   // đồng hồ đã chạy
         if (j.state == St.SAVE) {
             val sp = "%.0f MB/s".format(j.saveSpeed) + (if (j.saveEta >= 0) " · còn ${fmtDur(j.saveEta)}" else "")
-            b.setContentTitle("Đang lưu · ${j.savePct}%").setContentText(j.name).setProgress(100, j.savePct, false)
-                .setStyle(NotificationCompat.BigTextStyle().bigText("${j.name}\n$sp"))
+            b.setContentTitle(if (j.verifying) "Đang kiểm tra file mới" else "Đang lưu · ${j.savePct}%").setContentText(j.name)
+                .setProgress(100, j.savePct, j.verifying)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(if (j.verifying) "${j.name}\nKiểm tra kỹ trước khi thay file gốc" else "${j.name}\n$sp"))
         } else {
             val e = j.eta.text()
             val etaPart = when { j.progress >= 98 -> "sắp xong"; j.eta.disp < 0 -> "đang đo tốc độ…"; else -> "còn ${e.t}" }
@@ -194,6 +202,7 @@ class ConvertService : Service() {
         try { pfd?.close() } catch (_: Exception) {}
         pfd = null
         tmpFile?.delete(); tmpFile = null
+        fileTmp?.delete(); fileTmp = null; fileFin = null
         target?.let { deleteDoc(it) }; target = null
         direct = false
     }
@@ -205,6 +214,7 @@ class ConvertService : Service() {
         current = j
         val now = SystemClock.elapsedRealtime()
         j.state = St.RUN; j.progress = 0; j.msg = ""; j.t0 = now; j.wallStart = System.currentTimeMillis()
+        j.tries = 0; j.verifying = false; forceSw = false
         j.eta.reset(now)
         if (!session.contains(j)) session.add(j)
         update(j)
@@ -218,7 +228,8 @@ class ConvertService : Service() {
         }
         if (j.enc == 1 && info.hw.isEmpty()) { fail(j, "Máy không có encoder phần cứng cho $cn. Hãy đổi sang Tự động hoặc Phần mềm."); return }
         if (j.enc == 2 && info.sw.isEmpty()) { fail(j, "Máy không có encoder phần mềm cho $cn. Hãy đổi sang Tự động hoặc Phần cứng."); return }
-        val plan = Planner.plan(this, j.uri, j.mime, j.level, j.capMbps)
+        val plan = Planner.plan(this, j.uri, j.mime, j.level, j.capMbps, j.autoMbps, j.fps)
+        j.hasAudio = plan.hasAudio; j.brMbps = plan.bitrate / 1e6
         j.durSec = plan.durSec; j.srcBytes = plan.srcBytes; j.estBytes = plan.estBytes
         j.srcFps = plan.fps; j.srcW = plan.w; j.srcH = plan.h; j.srcVideoBps = plan.srcVideoBps
         j.szp.reset(plan.estBytes)
@@ -232,6 +243,7 @@ class ConvertService : Service() {
                   else Enc.preflight(j.mime, j.enc, plan.w, plan.h, effFps, plan.bitrate, j.fast)
         if (!chk.ok) { fail(j, chk.msg); return }
         curChk = chk
+        j.brMbps = chk.bitrate / 1e6
         update(j)
         startEncode(j, chk.bitrate, true)
     }
@@ -244,8 +256,25 @@ class ConvertService : Service() {
         curBr = br
         val need = j.estBytes
         var outPath = ""
-        direct = false
-        if (tryDirect) {
+        direct = false; fileTmp = null; fileFin = null
+        if (tryDirect && Storage.hasAll(this)) {
+            // Có quyền toàn bộ file: ghi thẳng vào thư mục đích bằng đường dẫn thật (không qua bộ nhớ đệm)
+            try {
+                val src = Storage.srcFile(this, j.uri)
+                val dir = Storage.outDir(src, j.sameDir, j.outDir)
+                if (need > 0 && !spaceOk(dir.absolutePath, need)) throw IOException("Không đủ bộ nhớ: cần trống ~${humanSize(need)}")
+                val fin = Storage.unique(dir, outName(j))
+                val tmp = File(dir, ".${fin.name}.part")
+                tmp.delete()
+                if (!tmp.createNewFile()) throw IOException("không tạo được file tạm")
+                fileTmp = tmp; fileFin = fin; outPath = tmp.absolutePath
+            } catch (e: Exception) {
+                val low = e.message?.startsWith("Không đủ bộ nhớ") == true
+                discardOutput()
+                if (low) { fail(j, e.message ?: "Không đủ bộ nhớ"); return }
+            }
+        }
+        if (tryDirect && fileTmp == null) {
             try {
                 if (j.outDir == null && need > 0 && !spaceOk(Environment.getExternalStorageDirectory().absolutePath, need))
                     throw IOException("Không đủ bộ nhớ: cần trống ~${humanSize(need)}")
@@ -260,7 +289,7 @@ class ConvertService : Service() {
                 if (low) { fail(j, e.message ?: "Không đủ bộ nhớ"); return }
             }
         }
-        if (!direct) {
+        if (!direct && fileTmp == null) {
             if (need > 0 && !spaceOk(cacheDir.absolutePath, need)) {
                 fail(j, "Không đủ bộ nhớ: cần trống ~${humanSize(need)} cho file tạm, hiện còn ${humanSize(StatFs(cacheDir.absolutePath).availableBytes)}")
                 return
@@ -282,13 +311,14 @@ class ConvertService : Service() {
         }
         val defEnc = DefaultEncoderFactory.Builder(this)
             .setEnableFallback(false)
-            .setVideoEncoderSelector(Enc.selector(if (j.enc == 3) 0 else j.enc, if (j.enc == 3) null else chk?.name))
+            .setVideoEncoderSelector(Enc.selector(if (j.enc == 3) 0 else if (forceSw) 2 else j.enc, if (j.enc == 3) null else chk?.name))
             .setRequestedVideoEncoderSettings(vb.build())
             .build()
         val outFps = if (j.fps > 0 && (j.srcFps <= 0 || j.fps < j.srcFps - 0.5)) j.fps else j.srcFps
         val enc: Codec.EncoderFactory = if (j.enc == 3) AomEncoderFactory(defEnc, br, outFps, j.fast) else defEnc
 
         val wasDirect = direct
+        val fileTmpUsed = fileTmp; val fileFinUsed = fileFin
         val tmpUsed = tmpFile
         val t = Transformer.Builder(this)
             .setVideoMimeType(j.mime)
@@ -298,14 +328,16 @@ class ConvertService : Service() {
                 override fun onCompleted(c: Composition, r: ExportResult) {
                     if (runId != my) return
                     CrashGuard.clear(this@ConvertService)
-                    if (wasDirect) completeDirect(j) else saveFromTmp(j, tmpUsed!!, my)
+                    if (wasDirect) completeDirect(j, my)
+                    else if (fileTmpUsed != null && fileFinUsed != null) completeFile(j, fileTmpUsed, fileFinUsed, my)
+                    else saveFromTmp(j, tmpUsed!!, my)
                 }
                 override fun onError(c: Composition, r: ExportResult, e: ExportException) {
                     if (runId != my) return
                     transformer = null
                     val ioLike = e.errorCode == 1000 || e.errorCode in 2000..2999 || e.errorCode == 7001
                     discardOutput()
-                    if (wasDirect && ioLike) {
+                    if ((wasDirect || fileTmpUsed != null) && ioLike) {
                         restartClock(j)
                         j.msg = "Máy không cho ghi trực tiếp, đã chuyển sang file tạm. "
                         startEncode(j, br, false)
@@ -327,6 +359,34 @@ class ConvertService : Service() {
             return
         }
         poll(t, j, my)
+    }
+
+    private fun outName(j: Job): String {
+        val base = j.name.substringBeforeLast('.')
+        val tag = when (j.mime) { MimeTypes.VIDEO_H265 -> "h265"; MimeTypes.VIDEO_AV1 -> "av1"; else -> "h264" }
+        return "${base}_$tag.mp4"
+    }
+
+    private fun outFpsOf(j: Job): Double = if (j.fps > 0 && (j.srcFps <= 0 || j.fps < j.srcFps - 0.5)) j.fps else j.srcFps
+
+    private fun expect(j: Job) = Verify.Expect((j.durSec * 1000).toLong(), j.srcW, j.srcH, j.mime, j.hasAudio, outFpsOf(j))
+
+    // File mới không qua được kiểm tra: xoá file mới, giữ nguyên file gốc, làm lại tối đa 2 lần
+    // (lần 1: qua file tạm trong bộ nhớ đệm, lần 2: bộ mã hoá phần mềm nếu máy có)
+    private fun retryAfterBad(j: Job, why: String) {
+        discardOutput(); transformer = null
+        j.tries++
+        j.verifying = false
+        if (j.tries > 2) { fail(j, "File mới bị lỗi ($why) nên đã xoá file mới, giữ nguyên file gốc."); return }
+        j.state = St.RUN
+        restartClock(j)
+        j.msg = "File mới bị lỗi ($why), đang mã hoá lại. "
+        if (j.tries == 2 && j.enc != 3 && j.enc != 2) {
+            val sw = Enc.preflight(j.mime, 2, j.srcW, j.srcH, outFpsOf(j), curBr, false)
+            if (sw.ok) { curChk = sw; forceSw = true; j.msg += "Đổi sang bộ mã hoá phần mềm. " }
+        }
+        update(j)
+        startEncode(j, curBr, false)
     }
 
     private fun restartClock(j: Job) {
@@ -357,7 +417,7 @@ class ConvertService : Service() {
     }
 
     // ---------- Hoàn tất ----------
-    private fun completeDirect(j: Job) {
+    private fun completeDirect(j: Job, my: Int) {
         j.progress = 100
         val sz = try { pfd?.statSize ?: 0L } catch (_: Exception) { 0L }
         if (j.keepTime && j.tCreate > 0 && sz > 0) pfd?.let { patchFd(it, j.tCreate) }
@@ -370,18 +430,109 @@ class ConvertService : Service() {
             j.msg = "Máy không cho ghi trực tiếp, đã chuyển sang file tạm. "
             startEncode(j, curBr, false); return
         }
-        target = null; transformer = null
+        transformer = null
         j.outBytes = sz
-        finalizeOk(j, u)
-        update(j); current = null; next()
+        // Kiểm tra kỹ file mới (đọc hết mẫu + giải mã thử) trước khi hoàn tất / xoá file gốc
+        j.state = St.SAVE; j.verifying = true; j.savePct = 0; j.saveSpeed = 0.0; j.saveEta = -1.0
+        update(j)
+        Thread {
+            val res = Verify.check(this, u, null, expect(j), j.tries >= 2) { runId != my }
+            main.post {
+                if (runId != my) return@post
+                j.verifying = false
+                val er = res.err
+                if (er != null) retryAfterBad(j, er)      // discardOutput() xoá file mới (target), giữ nguyên file gốc
+                else { target = null; finalizeOk(j, u, res.warn); update(j); current = null; next() }
+            }
+        }.start()
+    }
+
+    // Chế độ toàn bộ file: file tạm nằm cùng thư mục đích -> kiểm tra -> đổi tên (không copy) -> thay file gốc
+    private fun completeFile(j: Job, tmp: File, fin: File, my: Int) {
+        j.state = St.SAVE; j.progress = 100; j.verifying = true
+        j.savePct = 0; j.saveSpeed = 0.0; j.saveEta = -1.0
+        update(j)
+        Thread {
+            var bad: String? = null; var saveErr: String? = null
+            var note = ""; var renamed = false
+            try {
+                if (j.keepTime && j.tCreate > 0) patchFile(tmp, j.tCreate)
+                val res = Verify.check(this, null, tmp, expect(j), j.tries >= 2) { runId != my }
+                if (runId != my) throw StopEx()
+                bad = res.err
+                val warn = res.warn
+                if (bad == null) {
+                    val len = tmp.length()
+                    if (!tmp.renameTo(fin)) { tmp.copyTo(fin, true); tmp.delete() }
+                    renamed = true
+                    if (fin.length() != len || len <= 0) throw IOException("file ghi ra không đầy đủ")
+                    if (j.keepTime && j.tMod > 0) fin.setLastModified(j.tMod)
+                    j.outBytes = len
+                    var cur = fin
+                    note = "Đã lưu ${fin.name}"
+                    val src = Storage.srcFile(this, j.uri)
+                    if (j.deleteOriginal) {
+                        if (warn != null) note += " · giữ file gốc ($warn)"
+                        else {
+                            val gone = (src != null && src != fin && src.exists() && src.delete()) || deleteDoc(j.uri)
+                            if (gone) {
+                                note += " · đã xoá file gốc"
+                                if (src != null) {
+                                    // Thay file gốc: file mới mang đúng tên cũ (nếu cùng thư mục và chưa bị chiếm)
+                                    val want = File(src.parentFile, src.nameWithoutExtension + ".mp4")
+                                    if (cur.parentFile == src.parentFile && !want.exists() && cur.renameTo(want)) {
+                                        cur = want; note = "Đã thay file gốc bằng ${want.name}"
+                                    }
+                                    Storage.scan(this, src)
+                                }
+                            } else note += " · không xoá được file gốc"
+                        }
+                    } else if (warn != null) note += " · ⚠ $warn"
+                    Storage.scan(this, cur)
+                }
+            } catch (e: StopEx) {
+                tmp.delete(); return@Thread
+            } catch (e: Exception) {
+                saveErr = if ((e.message ?: "").let { it.contains("ENOSPC") || it.contains("No space", true) })
+                    "Hết bộ nhớ khi lưu. Hãy dọn thêm chỗ trống hoặc chọn thư mục ở thẻ nhớ."
+                else "Lỗi lưu: ${e.message}"
+            }
+            if (bad != null || saveErr != null) { tmp.delete(); if (renamed) fin.delete() }
+            main.post {
+                if (runId != my) return@post
+                j.verifying = false
+                fileTmp = null; fileFin = null
+                val b = bad; val se = saveErr
+                if (se != null) fail(j, se)
+                else if (b != null) retryAfterBad(j, b)
+                else {
+                    transformer = null
+                    j.msg += note
+                    j.state = St.DONE; j.progress = 100
+                    update(j); current = null; next()
+                }
+            }
+        }.start()
     }
 
     private fun saveFromTmp(j: Job, tmp: File, my: Int) {
-        j.state = St.SAVE; j.progress = 100; update(j)
+        j.state = St.SAVE; j.progress = 100; j.verifying = true; j.savePct = 0; update(j)
         Thread {
             var u: Uri? = null
+            var warn: String? = null
             try {
                 if (j.keepTime && j.tCreate > 0) patchFile(tmp, j.tCreate)
+                // Kiểm tra file tạm TRƯỚC khi ghi ra thư mục đích
+                val res = Verify.check(this, null, tmp, expect(j), j.tries >= 2) { runId != my }
+                if (runId != my) throw StopEx()
+                val er = res.err
+                if (er != null) {
+                    tmp.delete()
+                    main.post { if (runId == my) { tmpFile = null; j.verifying = false; retryAfterBad(j, er) } }
+                    return@Thread
+                }
+                warn = res.warn
+                j.verifying = false
                 u = createTarget(j)
                 var copied = 0L
                 val total = tmp.length(); val ts = SystemClock.elapsedRealtime(); var lastUi = 0L
@@ -410,11 +561,12 @@ class ConvertService : Service() {
                 j.savePct = 100
                 if (copied <= 0 || copied != tmp.length()) throw IOException("file ghi ra không đầy đủ")
                 j.outBytes = copied
-                finalizeOk(j, u); j.state = St.DONE
+                finalizeOk(j, u, warn); j.state = St.DONE
             } catch (e: StopEx) {
                 u?.let { deleteDoc(it) }; tmp.delete(); return@Thread
             } catch (e: Exception) {
                 u?.let { deleteDoc(it) }
+                j.verifying = false
                 j.state = St.ERR
                 j.msg = if ((e.message ?: "").let { it.contains("ENOSPC") || it.contains("No space", true) })
                     "Hết bộ nhớ khi lưu. Hãy dọn thêm chỗ trống hoặc chọn thư mục ở thẻ nhớ."
@@ -425,7 +577,7 @@ class ConvertService : Service() {
         }.start()
     }
 
-    private fun finalizeOk(j: Job, u: Uri) {
+    private fun finalizeOk(j: Job, u: Uri, warn: String? = null) {
         val keep = j.keepTime && j.tMod > 0
         if (keep) setMtime(u, j.tMod)
         if (u.authority == MediaStore.AUTHORITY) {
@@ -447,12 +599,11 @@ class ConvertService : Service() {
         }
         j.state = St.DONE; j.progress = 100
         j.msg += "Đã lưu ${nameOfUri(u)}"
+        // Tới đây file mới đã qua Verify.check (đủ mẫu, đủ thời lượng, giải mã được) nên mới được xoá file gốc
         if (j.deleteOriginal) {
-            val od = outDurMs(u); val sd = (j.durSec * 1000).toLong()
-            val ok = od > 0 && sd > 0 && Math.abs(od - sd) <= Math.max(1000L, sd / 50)
-            j.msg += if (!ok) " · giữ file gốc (không xác minh được file mới)"
+            j.msg += if (warn != null) " · giữ file gốc ($warn)"
                      else if (deleteDoc(j.uri)) " · đã xoá file gốc" else " · không xoá được file gốc"
-        }
+        } else if (warn != null) j.msg += " · ⚠ $warn"
     }
 
     // ---------- Mốc thời gian gốc ----------

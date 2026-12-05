@@ -132,6 +132,8 @@ class MainActivity : ComponentActivity() {
     private var levelIdx = 1
     private var encIdx = 0
     private var capMbps = 0.0
+    private var autoMbps = true     // mỗi video tự đo và chọn Mbps riêng
+    private var sameDir = false     // lưu cùng thư mục video gốc (cần quyền toàn bộ file)
     private var fpsCap = 0.0
     private var battDlg: AlertDialog? = null
     private var report: CrashGuard.Verdict? = null
@@ -170,7 +172,8 @@ class MainActivity : ComponentActivity() {
     private val pickDir = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { u ->
         if (u != null) {
             try { contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION) } catch (_: Exception) {}
-            outDir = u; prefs.edit().putString("outDir", u.toString()).apply(); updateFolder(); updateChip()
+            outDir = u; sameDir = false
+            prefs.edit().putString("outDir", u.toString()).putBoolean("same", false).apply(); updateFolder(); updateChip()
         }
     }
     private val perm = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
@@ -197,6 +200,7 @@ class MainActivity : ComponentActivity() {
 
     private fun newJob(u: Uri) = Job(u, nameOf(u), codecs[codecIdx].second, speedIdx == 1, outDir, delOrig).also {
         it.enc = encIdx; it.keepTime = keepTime; it.level = levelIdx; it.capMbps = capMbps; it.fps = fpsCap
+        it.autoMbps = autoMbps; it.sameDir = sameDir
     }
 
     private fun seg(labels: List<String>, sel: Int, on: (Int) -> Unit): LinearLayout {
@@ -239,6 +243,7 @@ class MainActivity : ComponentActivity() {
         encIdx = prefs.getInt("enc", 0); capMbps = prefs.getFloat("cap", 0f).toDouble()
         delOrig = prefs.getBoolean("del", false); keepTime = prefs.getBoolean("keep", true)
         outDir = prefs.getString("outDir", null)?.let { Uri.parse(it) }
+        autoMbps = prefs.getBoolean("auto", true); sameDir = prefs.getBoolean("same", outDir == null)
         fpsCap = prefs.getFloat("fps", 0f).toDouble()
         // Lần trước app chết giữa lúc mã hoá? Nếu do AV1 crash thì tự chuyển về H.265
         if (!ConvertService.active) report = CrashGuard.check(this)?.also {
@@ -347,9 +352,9 @@ class MainActivity : ComponentActivity() {
         LinearLayout.LayoutParams(w, h).apply { topMargin = dp(top); bottomMargin = dp(bottom) }
 
     private fun updateChip() {
-        val cap = (if (capMbps > 0) "≤ ${fmtNum(capMbps)} Mbps · " else "") + (if (fpsCap > 0) "≤ ${fmtNum(fpsCap)} fps · " else "")
+        val cap = (if (capMbps > 0) "≤ ${fmtNum(capMbps)} Mbps · " else if (autoMbps) "Tự đo Mbps · " else "") + (if (fpsCap > 0) "≤ ${fmtNum(fpsCap)} fps · " else "")
         chip.text = "${codecs[codecIdx].first} · ${Levels.names[levelIdx]} · $cap${speeds[speedIdx]} · ${encs[encIdx]}\n" +
-            (outDir?.let { folderName(it) } ?: "Movies/Converted")
+            (if (sameDir && Storage.hasAll(this)) "Cùng thư mục video gốc" else outDir?.let { folderName(it) } ?: "Movies/Converted")
     }
 
     private fun folderName(d: Uri): String {
@@ -357,7 +362,9 @@ class MainActivity : ComponentActivity() {
         return id.substringAfter(':', id).ifEmpty { "Bộ nhớ trong" }
     }
 
-    private fun updateFolder() { folderTv?.text = outDir?.let { folderName(it) } ?: "Movies/Converted (mặc định)" }
+    private fun updateFolder() {
+        folderTv?.text = if (sameDir && Storage.hasAll(this)) "Cùng thư mục video gốc" else outDir?.let { folderName(it) } ?: "Movies/Converted (mặc định)"
+    }
 
     private fun updateEnc() {
         val info = Enc.list(codecs[codecIdx].second)
@@ -377,14 +384,14 @@ class MainActivity : ComponentActivity() {
 
     // Tính lại dung lượng ước tính + ảnh xem trước cho các video đang chờ
     private fun refreshEstimates() {
-        val mime = codecs[codecIdx].second; val lv = levelIdx; val cap = capMbps
+        val mime = codecs[codecIdx].second; val lv = levelIdx; val cap = capMbps; val auto = autoMbps; val fcap = fpsCap
         val waiting = ConvertService.jobs.filter { it.state == St.WAIT }
         if (waiting.isEmpty()) return
         Thread {
             waiting.forEach { j ->
                 if (j.state != St.WAIT) return@forEach
-                val p = Planner.plan(this, j.uri, mime, lv, cap)
-                j.estBytes = p.estBytes; j.srcBytes = p.srcBytes
+                val p = Planner.plan(this, j.uri, mime, lv, cap, auto, fcap)
+                j.estBytes = p.estBytes; j.srcBytes = p.srcBytes; j.brMbps = p.bitrate / 1e6
                 j.srcFps = p.fps; j.srcW = p.w; j.srcH = p.h; j.srcVideoBps = p.srcVideoBps
                 if (j.thumb == null) j.thumb = Planner.thumb(this, j.uri)
                 runOnUiThread { render() }
@@ -416,6 +423,7 @@ class MainActivity : ComponentActivity() {
         body.addView(tv("Càng nhỏ gọn file càng nhẹ, đổi lại có thể mất chi tiết. Dung lượng ước tính hiện ngay trên từng video.", 12f, cMu).apply { setLineSpacing(0f, 1.2f) }, lp(top = 6))
 
         body.addView(section("Giới hạn bitrate tối đa"), lp(top = 18))
+        var refreshNote: () -> Unit = {}
         val capEt = EditText(this).apply {
             setText(if (capMbps > 0) fmtNum(capMbps) else ""); hint = "Không giới hạn"
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
@@ -427,6 +435,8 @@ class MainActivity : ComponentActivity() {
                 override fun afterTextChanged(s: Editable?) {
                     capMbps = s.toString().replace(',', '.').toDoubleOrNull()?.takeIf { it > 0 } ?: 0.0
                     prefs.edit().putFloat("cap", capMbps.toFloat()).apply()
+                    if (capMbps > 0 && autoMbps) { autoMbps = false; prefs.edit().putBoolean("auto", false).apply() }
+                    refreshNote()
                 }
             })
         }
@@ -443,23 +453,28 @@ class MainActivity : ComponentActivity() {
         }
         body.addView(quick, lp(top = 8))
         val autoNote = tv("", 12f, cAc).apply { setLineSpacing(0f, 1.2f) }
-        body.addView(tv("⚡  Tự chọn Mbps", 14f, Color.WHITE, true).apply {
+        refreshNote = {
+            val infos = ConvertService.jobs.filter { x -> x.srcW > 0 }
+            autoNote.text = if (!autoMbps)
+                "Đang tắt tự đo: mọi video dùng chung giới hạn ở trên. Bấm nút để mỗi video tự chọn Mbps riêng."
+            else if (infos.isEmpty())
+                "Đang bật: mỗi video sẽ được đo riêng (độ phân giải, FPS, bitrate gốc) rồi tự chọn Mbps của nó."
+            else "Đang bật, mỗi video một mức riêng:\n" + infos.take(8).joinToString("\n") { x ->
+                val rec = Planner.recommendMbps(x.srcW, x.srcH, effFps(x.srcFps), codecs[codecIdx].second, levelIdx, x.srcVideoBps)
+                "• ${x.name.take(28)}: ${fmtNum(if (capMbps > 0) Math.min(rec, capMbps) else rec)} Mbps"
+            } + (if (infos.size > 8) "\n… và ${infos.size - 8} video khác" else "")
+        }
+        body.addView(tv("⚡  Mỗi video tự chọn Mbps", 14f, Color.WHITE, true).apply {
             gravity = Gravity.CENTER; background = rip(cAc, 14); setPadding(0, dp(12), 0, dp(12))
             setOnClickListener {
                 it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
-                val infos = ConvertService.jobs.filter { x -> x.srcW > 0 }
-                val j = infos.firstOrNull { x -> x.state == St.WAIT } ?: infos.firstOrNull()
-                val fps = effFps(j?.srcFps ?: 0.0)
-                val rec = Planner.recommendMbps(j?.srcW ?: 0, j?.srcH ?: 0, fps, codecs[codecIdx].second, levelIdx, j?.srcVideoBps ?: 0.0)
-                capEt.setText(fmtNum(rec)); capEt.setSelection(capEt.text.length)
-                autoNote.text = if (j != null)
-                    "Đề xuất ${fmtNum(rec)} Mbps cho ${j.srcW}×${j.srcH} · ${fmtFps(fps)} fps · ${codecs[codecIdx].first} · ${Levels.names[levelIdx]}" +
-                        (if (infos.size > 1) ". Tính theo video đầu tiên; video nào có bitrate gốc thấp hơn vẫn tự hạ xuống." else "")
-                else "Chưa có video nên tính cho 1080p · 30 fps · ${codecs[codecIdx].first}. Thêm video rồi bấm lại để chính xác hơn."
+                autoMbps = true; prefs.edit().putBoolean("auto", true).apply()
+                capEt.setText(""); refreshNote()
             }
         }, lp(top = 10))
         body.addView(autoNote, lp(top = 6))
-        body.addView(tv("Để trống = tự tính theo từng video. Mức này chỉ là trần: bitrate tự tính theo video gốc rồi bị chặn ở đây (ví dụ 12 Mbps như CapCut).", 12f, cMu).apply { setLineSpacing(0f, 1.2f) }, lp(top = 6))
+        refreshNote()
+        body.addView(tv("Tự chọn: từng video được đo riêng rồi chọn Mbps phù hợp (không dùng chung một mức cho cả hàng đợi). Nhập số ở ô trên nếu muốn chặn cùng một trần cho mọi video (ví dụ 12 Mbps như CapCut).", 12f, cMu).apply { setLineSpacing(0f, 1.2f) }, lp(top = 6))
 
         // ----- FPS -----
         body.addView(section("Giới hạn FPS"), lp(top = 18))
@@ -502,6 +517,15 @@ class MainActivity : ComponentActivity() {
         body.addView(hwTv, lp(top = 8)); body.addView(swTv, lp(top = 2)); body.addView(aomTv, lp(top = 2))
 
         body.addView(section("Thư mục lưu"), lp(top = 18))
+        val permTv = tv("", 12.5f, cMu).apply { setLineSpacing(0f, 1.2f) }
+        if (Storage.hasAll(this)) { permTv.text = "✓ Đã có quyền truy cập toàn bộ file: ghi thẳng vào thư mục, không qua bộ nhớ đệm."; permTv.setTextColor(cOk) }
+        else if (!Storage.canAsk()) { permTv.text = "Android 10 trở xuống: app ghi qua thư mục đã chọn."; permTv.setTextColor(cMu) }
+        else { permTv.text = "Chưa có quyền truy cập toàn bộ file nên app phải ghi qua bộ nhớ đệm. Bấm đây để cấp quyền."; permTv.setTextColor(cEr)
+            permTv.setOnClickListener { Storage.requestAll(this) } }
+        body.addView(permTv, lp(top = 8))
+        body.addView(switchRow("Lưu cùng thư mục video gốc", "Cần quyền toàn bộ file; file mới nằm cạnh video gốc", sameDir) { _, on ->
+            sameDir = on; prefs.edit().putBoolean("same", on).apply(); updateFolder(); updateChip()
+        }, lp(top = 12))
         val fRow = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL; background = rip(cSv, 14); setPadding(dp(16), dp(13), dp(16), dp(13))
             setOnClickListener { pickDir.launch(null) }
@@ -512,10 +536,10 @@ class MainActivity : ComponentActivity() {
         body.addView(fRow, lp(top = 8))
         body.addView(tv("Dùng mặc định (Movies/Converted)", 12.5f, cAc, true).apply {
             setPadding(0, dp(10), 0, dp(4))
-            setOnClickListener { outDir = null; prefs.edit().remove("outDir").apply(); updateFolder(); updateChip() }
+            setOnClickListener { outDir = null; sameDir = false; prefs.edit().remove("outDir").putBoolean("same", false).apply(); updateFolder(); updateChip() }
         })
 
-        body.addView(switchRow("Tự xoá file gốc", "Chỉ xoá sau khi kiểm tra file mới đủ thời lượng", delOrig) { b, on ->
+        body.addView(switchRow("Tự xoá file gốc", "Chỉ xoá sau khi file mới qua kiểm tra: đủ khung hình, đủ thời lượng, giải mã được", delOrig) { b, on ->
             if (on) {
                 AlertDialog.Builder(this).setTitle("Bật tự xoá file gốc?")
                     .setMessage("Video gốc sẽ bị xoá vĩnh viễn sau khi chuyển đổi xong. Áp dụng khi bấm Bắt đầu.")
@@ -551,6 +575,17 @@ class MainActivity : ComponentActivity() {
 
     // ---------- Bắt đầu / Dừng ----------
     private fun onMainClick() {
+        if (!ConvertService.active && Storage.canAsk() && !Storage.hasAll(this) && !prefs.getBoolean("askedAll", false)) {
+            prefs.edit().putBoolean("askedAll", true).apply()
+            AlertDialog.Builder(this).setTitle("Cấp quyền truy cập toàn bộ file")
+                .setMessage("Không có quyền này, Android chỉ cho app ghi qua bộ nhớ đệm rồi chép lại, dễ lỗi và chậm.\n\n" +
+                    "Cấp quyền để app ghi thẳng vào thư mục của video gốc, kiểm tra kỹ rồi mới thay file gốc.\n\n" +
+                    "Bấm “Cấp quyền”, bật công tắc cho app này rồi quay lại bấm Bắt đầu.")
+                .setPositiveButton("Cấp quyền") { _, _ -> Storage.requestAll(this) }
+                .setNegativeButton("Bỏ qua") { _, _ -> onMainClick() }
+                .show()
+            return
+        }
         if (ConvertService.active) {
             AlertDialog.Builder(this).setTitle("Dừng chuyển đổi?")
                 .setMessage("File đang chạy sẽ bị huỷ và quay về hàng đợi. File đã xong được giữ nguyên.")
@@ -562,6 +597,7 @@ class MainActivity : ComponentActivity() {
             ConvertService.jobs.filter { it.state == St.WAIT }.forEach {   // áp cài đặt hiện tại cho các file đang chờ
                 it.mime = codecs[codecIdx].second; it.fast = speedIdx == 1; it.outDir = outDir; it.deleteOriginal = delOrig
                 it.enc = encIdx; it.keepTime = keepTime; it.level = levelIdx; it.capMbps = capMbps; it.fps = fpsCap
+                it.autoMbps = autoMbps; it.sameDir = sameDir
             }
             ConvertService.active = true
             ContextCompat.startForegroundService(this, Intent(this, ConvertService::class.java))
@@ -669,7 +705,8 @@ class MainActivity : ComponentActivity() {
                 St.WAIT -> {
                     val est = if (j.estBytes > 0 && j.srcBytes > 0) "${humanSize(j.srcBytes)} → ≈ ${humanSize(j.estBytes)} (${deltaText(j.estBytes, j.srcBytes)})"
                               else if (j.srcBytes > 0) humanSize(j.srcBytes) else ""
-                    sub.text = (if (running) "Trong hàng đợi" else "Sẵn sàng") + (if (est.isNotEmpty()) "\n$est" else "")
+                    val mb = if (j.brMbps > 0) " · " + String.format(java.util.Locale.US, "%.1f", j.brMbps) + " Mbps" else ""
+                    sub.text = (if (running) "Trong hàng đợi" else "Sẵn sàng") + (if (est.isNotEmpty()) "\n$est$mb" else "")
                     sub.setTextColor(cMu)
                 }
                 St.RUN -> {
@@ -678,7 +715,7 @@ class MainActivity : ComponentActivity() {
                     sub.setTextColor(cAc)
                 }
                 St.SAVE -> {
-                    sub.text = "Đang lưu · $pct%" + (if (j.saveSpeed > 0) " · %.0f MB/s".format(j.saveSpeed) else "") +
+                    sub.text = if (j.verifying) "Đang kiểm tra file mới…" else "Đang lưu · $pct%" + (if (j.saveSpeed > 0) " · %.0f MB/s".format(j.saveSpeed) else "") +
                         (if (j.saveEta >= 0) " · còn ${fmtDur(j.saveEta)}" else "")
                     sub.setTextColor(cAc)
                 }

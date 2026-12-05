@@ -42,7 +42,7 @@ object Levels {
 
 class Plan(val bitrate: Int, val durSec: Double, val srcBytes: Long, val estBytes: Long,
            val w: Int = 0, val h: Int = 0, val fps: Double = 0.0, val srcVideoBps: Double = 0.0,
-           val srcMime: String = MimeTypes.VIDEO_H264)
+           val srcMime: String = MimeTypes.VIDEO_H264, val hasAudio: Boolean = false)
 
 fun fmtFps(f: Double): String =
     if (Math.abs(f - Math.round(f)) < 0.05) Math.round(f).toString() else String.format(Locale.US, "%.2f", f)
@@ -50,8 +50,9 @@ fun fmtFps(f: Double): String =
 object Planner {
     private val eff = mapOf(MimeTypes.VIDEO_H264 to 1.0, MimeTypes.VIDEO_H265 to 0.70, MimeTypes.VIDEO_AV1 to 0.60)
 
-    // Bitrate tự động theo video gốc (như planBitrate của bản HTML) + mức nén + giới hạn tối đa
-    fun plan(ctx: Context, uri: Uri, mime: String, level: Int, capMbps: Double): Plan {
+    // Bitrate tự động theo video gốc (như planBitrate của bản HTML) + mức nén + giới hạn tối đa.
+    // auto = true: MỖI video được đo riêng (độ phân giải, FPS thật, bitrate gốc) rồi tự chọn Mbps của riêng nó.
+    fun plan(ctx: Context, uri: Uri, mime: String, level: Int, capMbps: Double, auto: Boolean = false, capFps: Double = 0.0): Plan {
         var w = 0; var h = 0; var durMs = 0L; var size = 0L
         var srcMime = MimeTypes.VIDEO_H264; var hasAudio = false
         var frames = 0L; var fpsFmt = 0.0; var videoBps = 0.0
@@ -91,6 +92,10 @@ object Planner {
 
         val lv = level.coerceIn(0, 2)
         val effT = eff[mime] ?: 1.0
+        // FPS thật: ưu tiên số khung hình / thời lượng (chính xác với 29.97, 59.94), không có thì lấy từ metadata
+        val measured = if (frames > 0 && durMs > 0) frames * 1000.0 / durMs else 0.0
+        val fps = if (measured in 1.0..240.0) measured else fpsFmt
+        val outFps = if (capFps > 0 && (fps <= 0 || capFps < fps - 0.5)) capFps else fps
         var br: Double
         if (durMs <= 0 || size <= 0) br = 8_000_000.0
         else {
@@ -101,14 +106,12 @@ object Planner {
             val floor = w.toDouble() * h * 0.6 * effT * Levels.floorF[lv]
             br = Math.min(video, Math.max(floor, video * ratio * Levels.factor[lv]))
         }
+        if (auto && w > 0 && h > 0) br = recommendMbps(w, h, outFps, mime, lv, videoBps) * 1_000_000
         if (capMbps > 0) br = Math.min(br, capMbps * 1_000_000)
         val bi = br.toInt().coerceIn(500_000, 80_000_000)
         val sec = durMs / 1000.0
         val est = if (durMs > 0) (bi * sec / 8 + (if (hasAudio) 160_000 * sec / 8 else 0.0)).toLong() else 0L
-        // FPS thật: ưu tiên số khung hình / thời lượng (chính xác với 29.97, 59.94), không có thì lấy từ metadata
-        val measured = if (frames > 0 && durMs > 0) frames * 1000.0 / durMs else 0.0
-        val fps = if (measured in 1.0..240.0) measured else fpsFmt
-        return Plan(bi, sec, size, est, w, h, fps, videoBps, srcMime)
+        return Plan(bi, sec, size, est, w, h, fps, videoBps, srcMime, hasAudio)
     }
 
     // Gợi ý Mbps theo độ phân giải, FPS, codec và mức nén; không vượt bitrate video gốc
