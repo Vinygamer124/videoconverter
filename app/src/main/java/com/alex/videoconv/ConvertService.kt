@@ -474,18 +474,43 @@ class ConvertService : Service() {
                     if (j.deleteOriginal) {
                         if (warn != null) note += " · giữ file gốc ($warn)"
                         else {
-                            val gone = (src != null && src != fin && src.exists() && src.delete()) || deleteDoc(j.uri)
-                            if (gone) {
-                                note += " · đã xoá file gốc"
-                                if (src != null) {
-                                    // Thay file gốc: file mới mang đúng tên cũ (nếu cùng thư mục và chưa bị chiếm)
-                                    val want = File(src.parentFile, src.nameWithoutExtension + ".mp4")
-                                    if (cur.parentFile == src.parentFile && !want.exists() && cur.renameTo(want)) {
-                                        cur = want; note = "Đã thay file gốc bằng ${want.name}"
+                            // Luôn giữ phần mở rộng .mp4. Với file gốc khác .mp4 (mov, mkv, avi...):
+                            // đổi tên file MỚI thành "<tên gốc>.mp4" và kiểm tra nó còn nguyên TRƯỚC khi xoá file gốc,
+                            // nên không có thời điểm nào cả hai cùng mất.
+                            var renamedFirst = false
+                            if (src != null && src != fin && cur.parentFile == src.parentFile) {
+                                val want = File(src.parentFile, src.nameWithoutExtension + ".mp4")
+                                val sameName = want.name.equals(src.name, ignoreCase = true)
+                                if (!sameName && !want.exists() && cur.renameTo(want)) {
+                                    if (want.exists() && want.length() == len) {
+                                        cur = want; renamedFirst = true
+                                        if (j.keepTime && j.tMod > 0) want.setLastModified(j.tMod)
+                                        Storage.scan(this, cur)
+                                    } else {
+                                        // đổi tên lỗi: trả về tên cũ, giữ nguyên file gốc
+                                        if (want.exists() && !cur.exists()) want.renameTo(cur)
                                     }
-                                    Storage.scan(this, src)
                                 }
-                            } else note += " · không xoá được file gốc"
+                            }
+                            if (renamedFirst) {
+                                val gone = (src != null && src.exists() && src.delete()) || deleteDoc(j.uri)
+                                note = if (gone) "Đã thay file gốc bằng ${cur.name}"
+                                       else "Đã lưu ${cur.name} · không xoá được file gốc"
+                                if (src != null) Storage.scan(this, src)
+                            } else {
+                                // Gốc đã là .mp4 cùng tên (hoặc không xác định được đường dẫn): giữ cách cũ
+                                val gone = (src != null && src != fin && src.exists() && src.delete()) || deleteDoc(j.uri)
+                                if (gone) {
+                                    note += " · đã xoá file gốc"
+                                    if (src != null) {
+                                        val want = File(src.parentFile, src.nameWithoutExtension + ".mp4")
+                                        if (cur.parentFile == src.parentFile && !want.exists() && cur.renameTo(want)) {
+                                            cur = want; note = "Đã thay file gốc bằng ${want.name}"
+                                        }
+                                        Storage.scan(this, src)
+                                    }
+                                } else note += " · không xoá được file gốc"
+                            }
                         }
                     } else if (warn != null) note += " · ⚠ $warn"
                     Storage.scan(this, cur)
