@@ -53,6 +53,7 @@ enable_language(ASM)   # SVT-AV1 trên arm64 có file .S
 set(BUILD_APPS OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(EXCLUDE_HASH ON CACHE BOOL "" FORCE)        # không gọi git để lấy hash (bản tải về không có .git)
+set(ENABLE_AVX512 OFF CACHE BOOL "" FORCE)      # arm64: clang vẫn nhận cờ -mavx512f nên SVT tự bật AVX-512 -> lỗi immintrin.h; ép tắt
 set(SVT_AV1_LTO OFF CACHE BOOL "" FORCE)        # tắt LTO cho build nhanh và ccache hoạt động
 set(SVT_TAG "v4.3.1" CACHE STRING "Tag SVT-AV1 khi không có thư mục svt-av1/ cục bộ")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/svt-av1/CMakeLists.txt")
