@@ -49,6 +49,13 @@ target_link_libraries(aomjni aom log)
 # SVT-AV1: dùng thư mục svt-av1/ nếu có trong repo; không thì tải đúng tag (đổi tag để nâng cấp)
 # Build thành libsvtjni.so riêng, nên nếu một bên không nạp được thì bên kia vẫn chạy.
 # ---------------------------------------------------------------------------------------------
+# Phải dùng clang của NDK để dịch .S: nếu để CMake tự tìm sẽ rơi vào /usr/bin/as của máy chủ (không hiểu --sysroot)
+set(CMAKE_ASM_COMPILER "${CMAKE_C_COMPILER}")
+if(CMAKE_C_COMPILER_TARGET)
+  set(CMAKE_ASM_COMPILER_TARGET "${CMAKE_C_COMPILER_TARGET}")
+elseif(ANDROID_PLATFORM_LEVEL)
+  set(CMAKE_ASM_COMPILER_TARGET "aarch64-none-linux-android${ANDROID_PLATFORM_LEVEL}")
+endif()
 enable_language(ASM)   # SVT-AV1 trên arm64 có file .S
 set(BUILD_APPS OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
