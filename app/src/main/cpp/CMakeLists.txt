@@ -1,6 +1,24 @@
 cmake_minimum_required(VERSION 3.16)
 project(aomjni C CXX)
 
+# ---------------------------------------------------------------------------------------------
+# BẮT BUỘC đặt ở ngay đầu file, TRƯỚC add_subdirectory(libaom / svt-av1):
+# libaom và SVT-AV1 đều tự gọi enable_language(ASM). Ngôn ngữ ASM chỉ được dò compiler MỘT lần, nên nếu
+# để chúng gọi trước thì CMake chọn /usr/bin/as của máy chủ (không hiểu --sysroot, sai kiến trúc) -> lỗi dav1d_asm.S.
+# Ép dùng đúng clang của NDK (cùng compiler với C) rồi mới bật ASM.
+# ---------------------------------------------------------------------------------------------
+set(CMAKE_ASM_COMPILER "${CMAKE_C_COMPILER}" CACHE FILEPATH "" FORCE)
+if(CMAKE_C_COMPILER_TARGET)
+  set(CMAKE_ASM_COMPILER_TARGET "${CMAKE_C_COMPILER_TARGET}")
+elseif(ANDROID_PLATFORM_LEVEL)
+  set(CMAKE_ASM_FLAGS "${CMAKE_ASM_FLAGS} --target=aarch64-none-linux-android${ANDROID_PLATFORM_LEVEL}")
+endif()
+enable_language(ASM)
+message(STATUS "ASM compiler = ${CMAKE_ASM_COMPILER}")
+if(CMAKE_ASM_COMPILER MATCHES "/as$")
+  message(FATAL_ERROR "ASM compiler đang là ${CMAKE_ASM_COMPILER}, phải là clang của NDK")
+endif()
+
 # libaom luôn build ở Release (nếu không, bản debug của app sẽ chạy -O0 và cực chậm)
 set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -49,14 +67,7 @@ target_link_libraries(aomjni aom log)
 # SVT-AV1: dùng thư mục svt-av1/ nếu có trong repo; không thì tải đúng tag (đổi tag để nâng cấp)
 # Build thành libsvtjni.so riêng, nên nếu một bên không nạp được thì bên kia vẫn chạy.
 # ---------------------------------------------------------------------------------------------
-# Phải dùng clang của NDK để dịch .S: nếu để CMake tự tìm sẽ rơi vào /usr/bin/as của máy chủ (không hiểu --sysroot)
-set(CMAKE_ASM_COMPILER "${CMAKE_C_COMPILER}")
-if(CMAKE_C_COMPILER_TARGET)
-  set(CMAKE_ASM_COMPILER_TARGET "${CMAKE_C_COMPILER_TARGET}")
-elseif(ANDROID_PLATFORM_LEVEL)
-  set(CMAKE_ASM_COMPILER_TARGET "aarch64-none-linux-android${ANDROID_PLATFORM_LEVEL}")
-endif()
-enable_language(ASM)   # SVT-AV1 trên arm64 có file .S
+
 set(BUILD_APPS OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
 set(EXCLUDE_HASH ON CACHE BOOL "" FORCE)        # không gọi git để lấy hash (bản tải về không có .git)
