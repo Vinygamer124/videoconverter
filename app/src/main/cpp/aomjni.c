@@ -68,7 +68,7 @@ static void rgba_to_i420(const uint8_t *src, int stride, aom_image_t *im, int w,
 
 // fast=1: usage REALTIME + CBR, không lookahead. fast=0: GOOD_QUALITY + VBR, lookahead 16.
 JNIEXPORT jlong JNICALL Java_com_alex_videoconv_AomNative_nCreate(JNIEnv *env, jclass cls, jint w, jint h,
-    jint fpsNum, jint fpsDen, jint bitrateKbps, jint cpuUsed, jint threads, jboolean fast) {
+    jint fpsNum, jint fpsDen, jint bitrateKbps, jint cpuUsed, jint threads, jboolean fast, jint cqLevel) {
   Ctx *c = (Ctx *)calloc(1, sizeof(Ctx));
   if (!c) return 0;
   c->w = w; c->h = h;
@@ -80,12 +80,15 @@ JNIEXPORT jlong JNICALL Java_com_alex_videoconv_AomNative_nCreate(JNIEnv *env, j
   cfg.g_timebase.num = 1; cfg.g_timebase.den = 1000000;       // pts tính bằng micro giây
   cfg.g_threads = threads > 0 ? threads : 4;
   cfg.g_lag_in_frames = fast ? 0 : 16;
-  cfg.rc_end_usage = fast ? AOM_CBR : AOM_VBR;
+  // cqLevel > 0 (chỉ chế độ chậm): Constrained Quality — giữ chất lượng ổn định, bitrate chỉ là mức trần
+  int useCq = (!fast && cqLevel > 0);
+  cfg.rc_end_usage = fast ? AOM_CBR : (useCq ? AOM_CQ : AOM_VBR);
   cfg.rc_target_bitrate = bitrateKbps;
   cfg.kf_mode = AOM_KF_AUTO;
   cfg.kf_max_dist = 300;
   if (aom_codec_enc_init(&c->codec, aom_codec_av1_cx(), &cfg, 0) != AOM_CODEC_OK) { free(c); return 0; }
   aom_codec_control(&c->codec, AOME_SET_CPUUSED, cpuUsed);
+  if (useCq) aom_codec_control(&c->codec, AOME_SET_CQ_LEVEL, cqLevel);
   aom_codec_control(&c->codec, AV1E_SET_ROW_MT, 1);
   if (w >= 1440) aom_codec_control(&c->codec, AV1E_SET_TILE_COLUMNS, w >= 2880 ? 2 : 1);
   aom_codec_control(&c->codec, AV1E_SET_COLOR_PRIMARIES, 1);          // BT.709
@@ -146,18 +149,23 @@ JNIEXPORT jint JNICALL Java_com_alex_videoconv_AomNative_nFlush(JNIEnv *env, jcl
   return total;
 }
 
-// Lấy 1 gói: [key(1)][pts(8, big-endian)][dữ liệu...]; null nếu hết
-JNIEXPORT jbyteArray JNICALL Java_com_alex_videoconv_AomNative_nNext(JNIEnv *env, jclass cls, jlong h) {
+// Lấy 1 gói dưới dạng direct ByteBuffer bọc thẳng vùng malloc (không copy). meta[0]=pts, meta[1]=key.
+// Bên Java phải gọi nFree(buf) đúng 1 lần. Trả null nếu hết.
+JNIEXPORT jobject JNICALL Java_com_alex_videoconv_AomNative_nNext(JNIEnv *env, jclass cls, jlong h, jlongArray meta) {
   Ctx *c = (Ctx *)(intptr_t)h; Pkt *p = c->head;
   if (!p) return NULL;
   c->head = p->next; if (!c->head) c->tail = NULL;
-  jbyteArray out = (*env)->NewByteArray(env, (jsize)(9 + p->sz));
-  uint8_t hd[9]; hd[0] = (uint8_t)p->key;
-  for (int i = 0; i < 8; i++) hd[1 + i] = (uint8_t)((uint64_t)p->pts >> (8 * (7 - i)));
-  (*env)->SetByteArrayRegion(env, out, 0, 9, (jbyte *)hd);
-  (*env)->SetByteArrayRegion(env, out, 9, (jsize)p->sz, (jbyte *)p->data);
-  free(p->data); free(p);
-  return out;
+  jobject buf = (*env)->NewDirectByteBuffer(env, p->data, (jlong)p->sz);
+  if (!buf) { free(p->data); free(p); return NULL; }
+  jlong m[2] = { (jlong)p->pts, (jlong)p->key };
+  (*env)->SetLongArrayRegion(env, meta, 0, 2, m);
+  free(p);                         // chỉ giải phóng vỏ Pkt, p->data thuộc về ByteBuffer
+  return buf;
+}
+
+JNIEXPORT void JNICALL Java_com_alex_videoconv_AomNative_nFree(JNIEnv *env, jclass cls, jobject buf) {
+  void *a = buf ? (*env)->GetDirectBufferAddress(env, buf) : NULL;
+  if (a) free(a);
 }
 
 JNIEXPORT jstring JNICALL Java_com_alex_videoconv_AomNative_nError(JNIEnv *env, jclass cls, jlong h) {

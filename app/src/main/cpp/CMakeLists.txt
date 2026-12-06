@@ -19,9 +19,61 @@ set(CONFIG_MULTITHREAD 1 CACHE STRING "" FORCE)
 set(CONFIG_PIC 1 CACHE STRING "" FORCE)
 set(BUILD_SHARED_LIBS 0 CACHE BOOL "" FORCE)
 
-add_subdirectory(libaom ${CMAKE_CURRENT_BINARY_DIR}/libaom_build EXCLUDE_FROM_ALL)
+# Nguồn libaom: dùng thư mục libaom/ nếu còn trong repo; nếu đã xoá thì tải đúng tag (repo nhẹ, nâng cấp chỉ cần đổi tag)
+set(AOM_TAG "v3.15.3" CACHE STRING "Tag libaom khi không có thư mục libaom/ cục bộ")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libaom/CMakeLists.txt")
+  set(AOM_SRC "${CMAKE_CURRENT_SOURCE_DIR}/libaom")
+else()
+  include(FetchContent)
+  FetchContent_Declare(libaom
+    GIT_REPOSITORY https://aomedia.googlesource.com/aom
+    GIT_TAG ${AOM_TAG}
+    GIT_SHALLOW TRUE
+    GIT_PROGRESS FALSE)
+  FetchContent_GetProperties(libaom)
+  if(NOT libaom_POPULATED)
+    FetchContent_Populate(libaom)
+  endif()
+  set(AOM_SRC "${libaom_SOURCE_DIR}")
+endif()
+
+add_subdirectory(${AOM_SRC} ${CMAKE_CURRENT_BINARY_DIR}/libaom_build EXCLUDE_FROM_ALL)
 
 add_library(aomjni SHARED aomjni.c)
-target_include_directories(aomjni PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/libaom)
+target_include_directories(aomjni PRIVATE ${AOM_SRC})
 target_compile_options(aomjni PRIVATE -O3)
 target_link_libraries(aomjni aom log)
+
+
+# ---------------------------------------------------------------------------------------------
+# SVT-AV1: dùng thư mục svt-av1/ nếu có trong repo; không thì tải đúng tag (đổi tag để nâng cấp)
+# Build thành libsvtjni.so riêng, nên nếu một bên không nạp được thì bên kia vẫn chạy.
+# ---------------------------------------------------------------------------------------------
+enable_language(ASM)   # SVT-AV1 trên arm64 có file .S
+set(BUILD_APPS OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(EXCLUDE_HASH ON CACHE BOOL "" FORCE)        # không gọi git để lấy hash (bản tải về không có .git)
+set(SVT_AV1_LTO OFF CACHE BOOL "" FORCE)        # tắt LTO cho build nhanh và ccache hoạt động
+set(SVT_TAG "v4.3.1" CACHE STRING "Tag SVT-AV1 khi không có thư mục svt-av1/ cục bộ")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/svt-av1/CMakeLists.txt")
+  set(SVT_SRC "${CMAKE_CURRENT_SOURCE_DIR}/svt-av1")
+else()
+  include(FetchContent)
+  FetchContent_Declare(svtav1
+    GIT_REPOSITORY https://gitlab.com/AOMediaCodec/SVT-AV1.git
+    GIT_TAG ${SVT_TAG}
+    GIT_SHALLOW TRUE
+    GIT_PROGRESS FALSE)
+  FetchContent_GetProperties(svtav1)
+  if(NOT svtav1_POPULATED)
+    FetchContent_Populate(svtav1)
+  endif()
+  set(SVT_SRC "${svtav1_SOURCE_DIR}")
+endif()
+
+add_subdirectory(${SVT_SRC} ${CMAKE_CURRENT_BINARY_DIR}/svt_build EXCLUDE_FROM_ALL)
+
+add_library(svtjni SHARED svtjni.c)
+target_include_directories(svtjni PRIVATE ${SVT_SRC}/Source/API)
+target_compile_options(svtjni PRIVATE -O3)
+target_link_libraries(svtjni SvtAv1Enc log)

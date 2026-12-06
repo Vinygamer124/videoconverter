@@ -2,12 +2,16 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
 android {
     namespace = "com.alex.videoconv"
     compileSdk = 35
+    ndkVersion = "26.1.10909125"
     defaultConfig {
         applicationId = "com.alex.videoconv"
         minSdk = 29; targetSdk = 34
         versionCode = 140 + (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0); versionName = "1.4"
         ndk { abiFilters += listOf("arm64-v8a") }
-        externalNativeBuild { cmake { arguments += listOf("-DANDROID_STL=c++_static", "-DANDROID_ARM_NEON=TRUE") } }
+        externalNativeBuild { cmake {
+            arguments += listOf("-DANDROID_STL=c++_static", "-DANDROID_ARM_NEON=TRUE")
+            if (System.getenv("USE_CCACHE") == "1") arguments += listOf("-DCMAKE_C_COMPILER_LAUNCHER=ccache", "-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", "-DCMAKE_ASM_COMPILER_LAUNCHER=ccache")
+        } }
     }
     externalNativeBuild { cmake { path = file("src/main/cpp/CMakeLists.txt"); version = "3.22.1" } }
     signingConfigs { create("fixed") { storeFile = file("fixed.keystore"); storePassword = "videoconv"; keyAlias = "videoconv"; keyPassword = "videoconv" } }

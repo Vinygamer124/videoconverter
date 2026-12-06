@@ -37,9 +37,10 @@ class Job(
     var t0 = 0L; var wallStart = 0L
     var durSec = 0.0
     var srcBytes = 0L; var estBytes = 0L; var outBytes = 0L
-    var enc = 0                 // 0 tự động, 1 phần cứng, 2 phần mềm
+    var enc = 0                 // 0 tự động, 1 phần cứng, 2 phần mềm, 3 libaom, 4 SVT-AV1
     var level = 1               // mức nén
     var capMbps = 0.0           // giới hạn tối đa, 0 = không giới hạn
+    var targetMb = 0.0          // dung lượng mục tiêu (MB), 0 = tắt
     var fps = 0.0               // giới hạn FPS, 0 = giữ FPS gốc
     var srcFps = 0.0; var srcW = 0; var srcH = 0; var srcVideoBps = 0.0   // thông tin video gốc
     var keepTime = true
@@ -58,6 +59,14 @@ class Job(
         eta.reset(SystemClock.elapsedRealtime()); szp.reset(estBytes)
     }
 }
+
+@androidx.media3.common.util.UnstableApi
+private val IO_LIKE_CODES = setOf(
+    ExportException.ERROR_CODE_IO_UNSPECIFIED,
+    ExportException.ERROR_CODE_IO_FILE_NOT_FOUND,
+    ExportException.ERROR_CODE_IO_NO_PERMISSION,
+    ExportException.ERROR_CODE_MUXING_FAILED
+)
 
 fun clockText(ms: Long): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ms))
 
@@ -107,7 +116,11 @@ class ConvertService : Service() {
         })
         wake = (getSystemService(POWER_SERVICE) as PowerManager)
             .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "videoconv:wake").apply { acquire(6 * 60 * 60 * 1000L) }
-        startForeground(1, notifFor(null), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        Thermal.start(applicationContext)
+        Thermal.onChange = { _ -> current?.let { update(it) } }
+        startForeground(1, notifFor(null),
+            if (Build.VERSION.SDK_INT >= 35) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+            else ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
     }
 
     override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
@@ -128,7 +141,7 @@ class ConvertService : Service() {
             .setOngoing(true).setOnlyAlertOnce(true).setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setContentIntent(openApp()).addAction(0, "Dừng", stopPi())
         if (j == null) return b.setContentTitle("Video Converter").setContentText("Đang chuẩn bị…").setProgress(0, 0, true).build()
-        b.setSubText("File ${jobs.indexOf(j) + 1}/${jobs.size} · ${codecLabel(j.mime)}")
+        b.setSubText("File ${jobs.indexOf(j) + 1}/${jobs.size} · ${codecLabel(j.mime)}" + (Thermal.label()?.let { " · 🌡" } ?: ""))
         b.setLargeIcon(j.thumb)
         if (j.wallStart > 0) b.setUsesChronometer(true).setWhen(j.wallStart).setShowWhen(true)   // đồng hồ đã chạy
         if (j.state == St.SAVE) {
@@ -143,6 +156,7 @@ class ConvertService : Service() {
             val szLine = if (sz != null) "≈ ${humanSize(sz[1])}" + (if (j.srcBytes > 0) " (${deltaText(sz[1], j.srcBytes)})" else "") else ""
             val big = buildString {
                 append(j.name); append("\n$etaPart")
+                Thermal.label()?.let { append("\n🌡 $it") }
                 if (e.atMs > 0) append(" · xong lúc ${clockText(e.atMs)}")
                 if (szLine.isNotEmpty()) append("\nDung lượng dự đoán $szLine")
             }
@@ -222,13 +236,14 @@ class ConvertService : Service() {
         if (j.thumb == null) j.thumb = Planner.thumb(this, j.uri)
         val info = Enc.list(j.mime)
         val cn = codecLabel(j.mime)
-        if (j.enc == 3) {
-            if (j.mime != MimeTypes.VIDEO_AV1) { fail(j, "libaom chỉ mã hoá AV1. Hãy chọn codec AV1 hoặc đổi bộ mã hoá."); return }
-            if (!AomNative.available()) { fail(j, "Không nạp được libaom trên máy này (cần chip arm64)."); return }
+        if (j.enc >= 3) {
+            val lib = if (j.enc == 4) "SVT-AV1" else "libaom"
+            if (j.mime != MimeTypes.VIDEO_AV1) { fail(j, "$lib chỉ mã hoá AV1. Hãy chọn codec AV1 hoặc đổi bộ mã hoá."); return }
+            if (!(if (j.enc == 4) SvtNative.available() else AomNative.available())) { fail(j, "Không nạp được $lib trên máy này (cần chip arm64)."); return }
         }
         if (j.enc == 1 && info.hw.isEmpty()) { fail(j, "Máy không có encoder phần cứng cho $cn. Hãy đổi sang Tự động hoặc Phần mềm."); return }
         if (j.enc == 2 && info.sw.isEmpty()) { fail(j, "Máy không có encoder phần mềm cho $cn. Hãy đổi sang Tự động hoặc Phần cứng."); return }
-        val plan = Planner.plan(this, j.uri, j.mime, j.level, j.capMbps, j.autoMbps, j.fps)
+        val plan = Planner.plan(this, j.uri, j.mime, j.level, j.capMbps, j.autoMbps, j.fps, j.enc >= 3 && j.fast, j.targetMb)
         j.hasAudio = plan.hasAudio; j.brMbps = plan.bitrate / 1e6
         j.durSec = plan.durSec; j.srcBytes = plan.srcBytes; j.estBytes = plan.estBytes
         j.srcFps = plan.fps; j.srcW = plan.w; j.srcH = plan.h; j.srcVideoBps = plan.srcVideoBps
@@ -239,7 +254,7 @@ class ConvertService : Service() {
         if (j.fps > 0 && plan.fps > 0 && j.fps >= plan.fps - 0.5) j.msg += "Giữ FPS gốc (${fmtFps(plan.fps)}) vì mức đặt không thấp hơn. "
         val effFps = if (j.fps > 0 && (plan.fps <= 0 || j.fps < plan.fps - 0.5)) j.fps else plan.fps
         // Kiểm tra encoder trước khi chạy để tránh crash / lỗi khó hiểu (nhất là AV1)
-        val chk = if (j.enc == 3) Enc.Check(true, "", plan.bitrate, "libaom")
+        val chk = if (j.enc >= 3) Enc.Check(true, "", plan.bitrate, if (j.enc == 4) "svt-av1" else "libaom")
                   else Enc.preflight(j.mime, j.enc, plan.w, plan.h, effFps, plan.bitrate, j.fast)
         if (!chk.ok) { fail(j, chk.msg); return }
         curChk = chk
@@ -311,11 +326,12 @@ class ConvertService : Service() {
         }
         val defEnc = DefaultEncoderFactory.Builder(this)
             .setEnableFallback(false)
-            .setVideoEncoderSelector(Enc.selector(if (j.enc == 3) 0 else if (forceSw) 2 else j.enc, if (j.enc == 3) null else chk?.name))
+            .setVideoEncoderSelector(Enc.selector(if (j.enc >= 3) 0 else if (forceSw) 2 else j.enc, if (j.enc >= 3) null else chk?.name))
             .setRequestedVideoEncoderSettings(vb.build())
             .build()
         val outFps = if (j.fps > 0 && (j.srcFps <= 0 || j.fps < j.srcFps - 0.5)) j.fps else j.srcFps
-        val enc: Codec.EncoderFactory = if (j.enc == 3) AomEncoderFactory(defEnc, br, outFps, j.fast) else defEnc
+        val enc: Codec.EncoderFactory = if (j.enc >= 3) AomEncoderFactory(defEnc, br, outFps, j.fast,
+            if (!j.fast && j.level == 0 && j.targetMb <= 0) (if (j.enc == 4) Levels.SVT_CRF else Levels.LIBAOM_CQ_LEVEL) else 0, j.enc == 4) else defEnc
 
         val wasDirect = direct
         val fileTmpUsed = fileTmp; val fileFinUsed = fileFin
@@ -323,7 +339,7 @@ class ConvertService : Service() {
         val t = Transformer.Builder(this)
             .setVideoMimeType(j.mime)
             .setEncoderFactory(enc)
-            .apply { if (j.enc == 3) { setMuxerFactory(InAppMp4Muxer.Factory()); setMaxDelayBetweenMuxerSamplesMs(androidx.media3.common.C.TIME_UNSET) } }
+            .apply { if (j.enc >= 3) { setMuxerFactory(InAppMp4Muxer.Factory()); setMaxDelayBetweenMuxerSamplesMs(androidx.media3.common.C.TIME_UNSET) } }
             .addListener(object : Transformer.Listener {
                 override fun onCompleted(c: Composition, r: ExportResult) {
                     if (runId != my) return
@@ -335,13 +351,16 @@ class ConvertService : Service() {
                 override fun onError(c: Composition, r: ExportResult, e: ExportException) {
                     if (runId != my) return
                     transformer = null
-                    val ioLike = e.errorCode == 1000 || e.errorCode in 2000..2999 || e.errorCode == 7001
+                    // Không dùng ERROR_CODE_UNSPECIFIED (1000): lỗi libaom/SVT-AV1 cũng mang mã này, thử lại bằng file tạm là vô nghĩa
+                    val ioLike = e.errorCode in IO_LIKE_CODES
+                    android.util.Log.e("VideoConv", "Export lỗi ${e.errorCodeName}", e)
+                    val detail = errDetail(e)
                     discardOutput()
                     if ((wasDirect || fileTmpUsed != null) && ioLike) {
                         restartClock(j)
                         j.msg = "Máy không cho ghi trực tiếp, đã chuyển sang file tạm. "
                         startEncode(j, br, false)
-                    } else fail(j, "Lỗi: ${e.errorCodeName}")
+                    } else fail(j, "Lỗi: ${e.errorCodeName}" + (if (detail.isNotEmpty()) "\n$detail" else ""))
                 }
             }).build()
         transformer = t
@@ -359,6 +378,18 @@ class ConvertService : Service() {
             return
         }
         poll(t, j, my)
+    }
+
+    // Gom message của cả chuỗi cause để hiện ra chuỗi lỗi gốc (vd. "libaom: aom_codec_encode: ...")
+    private fun errDetail(e: Throwable): String {
+        val parts = ArrayList<String>()
+        var t: Throwable? = e.cause; var n = 0
+        while (t != null && n < 5) {
+            val m = t.message?.trim()
+            if (!m.isNullOrEmpty() && parts.none { it.contains(m) }) parts += m
+            t = t.cause; n++
+        }
+        return parts.joinToString(" ← ").take(400)
     }
 
     private fun outName(j: Job): String {
@@ -381,7 +412,7 @@ class ConvertService : Service() {
         j.state = St.RUN
         restartClock(j)
         j.msg = "File mới bị lỗi ($why), đang mã hoá lại. "
-        if (j.tries == 2 && j.enc != 3 && j.enc != 2) {
+        if (j.tries == 2 && j.enc < 2) {
             val sw = Enc.preflight(j.mime, 2, j.srcW, j.srcH, outFpsOf(j), curBr, false)
             if (sw.ok) { curChk = sw; forceSw = true; j.msg += "Đổi sang bộ mã hoá phần mềm. " }
         }
@@ -786,7 +817,14 @@ class ConvertService : Service() {
         return try { contentResolver.delete(u, null, null) > 0 } catch (_: Exception) { false }
     }
 
+    // Android 15+ (targetSdk 35): dataSync và mediaProcessing đều bị giới hạn ~6 giờ/24 giờ, hết hạn phải dừng ngay
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        runCatching { stopAll() }
+        stopSelf()
+    }
+
     override fun onDestroy() {
+        Thermal.stop()
         runId++
         transformer?.cancel(); discardOutput(); active = false
         wake?.takeIf { it.isHeld }?.release(); super.onDestroy()

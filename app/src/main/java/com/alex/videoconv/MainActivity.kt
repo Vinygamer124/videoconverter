@@ -111,7 +111,7 @@ class MaxScroll(ctx: Context, private val maxH: Int) : ScrollView(ctx) {
 class MainActivity : ComponentActivity() {
     private val codecs = listOf("H.264" to MimeTypes.VIDEO_H264, "H.265" to MimeTypes.VIDEO_H265, "AV1" to MimeTypes.VIDEO_AV1)
     private val speeds = listOf("Chuẩn", "Nhanh")
-    private val encs = listOf("Tự động", "Phần cứng", "Phần mềm", "libaom")
+    private val encs = listOf("Tự động", "Phần cứng", "Phần mềm", "libaom", "SVT-AV1")
 
     private val night by lazy { (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES }
     private val cBg by lazy { if (night) 0xFF0B0D11.toInt() else 0xFFF3F4F8.toInt() }
@@ -132,6 +132,7 @@ class MainActivity : ComponentActivity() {
     private var levelIdx = 1
     private var encIdx = 0
     private var capMbps = 0.0
+    private var targetMb = 0.0
     private var autoMbps = true     // mỗi video tự đo và chọn Mbps riêng
     private var sameDir = false     // lưu cùng thư mục video gốc (cần quyền toàn bộ file)
     private var fpsCap = 0.0
@@ -156,6 +157,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var btnMain: TextView
     private var hwTv: TextView? = null
     private var aomTv: TextView? = null
+    private var svtTv: TextView? = null
     private var swTv: TextView? = null
     private var folderTv: TextView? = null
     private val cards = LinkedHashMap<Job, Card>()
@@ -199,7 +201,7 @@ class MainActivity : ComponentActivity() {
     private fun fmtNum(d: Double) = if (d == Math.floor(d)) d.toLong().toString() else d.toString()
 
     private fun newJob(u: Uri) = Job(u, nameOf(u), codecs[codecIdx].second, speedIdx == 1, outDir, delOrig).also {
-        it.enc = encIdx; it.keepTime = keepTime; it.level = levelIdx; it.capMbps = capMbps; it.fps = fpsCap
+        it.enc = encIdx; it.keepTime = keepTime; it.level = levelIdx; it.capMbps = capMbps; it.targetMb = targetMb; it.fps = fpsCap
         it.autoMbps = autoMbps; it.sameDir = sameDir
     }
 
@@ -211,7 +213,7 @@ class MainActivity : ComponentActivity() {
             t.setTextColor(if (i == s) Color.WHITE else cTx)
         }
         labels.forEachIndexed { i, l ->
-            val t = tv(l, 13f, cTx, true).apply {
+            val t = tv(l, if (labels.size >= 5) 11.5f else 13f, cTx, true).apply {
                 gravity = Gravity.CENTER; setPadding(dp(2), dp(10), dp(2), dp(10)); maxLines = 1
                 setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); paint(i); on(i) }
             }
@@ -240,7 +242,7 @@ class MainActivity : ComponentActivity() {
         if (!ConvertService.active)
             cacheDir.listFiles()?.filter { it.name.startsWith("out_") }?.forEach { it.delete() }
         codecIdx = prefs.getInt("codec", 1); speedIdx = prefs.getInt("speed", 0); levelIdx = prefs.getInt("level", 1)
-        encIdx = prefs.getInt("enc", 0); capMbps = prefs.getFloat("cap", 0f).toDouble()
+        encIdx = prefs.getInt("enc", 0); capMbps = prefs.getFloat("cap", 0f).toDouble(); targetMb = prefs.getFloat("tmb", 0f).toDouble()
         delOrig = prefs.getBoolean("del", false); keepTime = prefs.getBoolean("keep", true)
         outDir = prefs.getString("outDir", null)?.let { Uri.parse(it) }
         autoMbps = prefs.getBoolean("auto", true); sameDir = prefs.getBoolean("same", outDir == null)
@@ -380,17 +382,22 @@ class MainActivity : ComponentActivity() {
             else if (!AomNative.available()) { it.text = "libaom: ✗ cần chip arm64"; it.setTextColor(cEr) }
             else { it.text = "libaom: ✓ AV1 bằng CPU (chậm hơn, nén tốt hơn)"; it.setTextColor(cOk) }
         }
+        svtTv?.let {
+            if (codecs[codecIdx].second != MimeTypes.VIDEO_AV1) { it.text = "SVT-AV1: chỉ dùng cho AV1"; it.setTextColor(cMu) }
+            else if (!SvtNative.available()) { it.text = "SVT-AV1: ✗ cần chip arm64"; it.setTextColor(cEr) }
+            else { it.text = "SVT-AV1: ✓ AV1 bằng CPU (nhanh hơn libaom nhiều lõi)"; it.setTextColor(cOk) }
+        }
     }
 
     // Tính lại dung lượng ước tính + ảnh xem trước cho các video đang chờ
     private fun refreshEstimates() {
-        val mime = codecs[codecIdx].second; val lv = levelIdx; val cap = capMbps; val auto = autoMbps; val fcap = fpsCap
+        val mime = codecs[codecIdx].second; val lv = levelIdx; val cap = capMbps; val auto = autoMbps; val fcap = fpsCap; val aomFast = encIdx >= 3 && speedIdx == 1; val tmb = targetMb
         val waiting = ConvertService.jobs.filter { it.state == St.WAIT }
         if (waiting.isEmpty()) return
         Thread {
             waiting.forEach { j ->
                 if (j.state != St.WAIT) return@forEach
-                val p = Planner.plan(this, j.uri, mime, lv, cap, auto, fcap)
+                val p = Planner.plan(this, j.uri, mime, lv, cap, auto, fcap, aomFast, tmb)
                 j.estBytes = p.estBytes; j.srcBytes = p.srcBytes; j.brMbps = p.bitrate / 1e6
                 j.srcFps = p.fps; j.srcW = p.w; j.srcH = p.h; j.srcVideoBps = p.srcVideoBps
                 if (j.thumb == null) j.thumb = Planner.thumb(this, j.uri)
@@ -421,6 +428,29 @@ class MainActivity : ComponentActivity() {
         body.addView(section("Mức nén"), lp(top = 18))
         body.addView(seg(Levels.names, levelIdx) { levelIdx = it; prefs.edit().putInt("level", it).apply() }, lp(top = 8))
         body.addView(tv("Càng nhỏ gọn file càng nhẹ, đổi lại có thể mất chi tiết. Dung lượng ước tính hiện ngay trên từng video.", 12f, cMu).apply { setLineSpacing(0f, 1.2f) }, lp(top = 6))
+
+        body.addView(tv("Với libaom / SVT-AV1 (chế độ chậm), “Giữ chất lượng” dùng CQ/CRF: chất lượng ổn định, bitrate chỉ là mức trần nên file có thể nhỏ hơn ước tính.", 12f, cMu).apply { setLineSpacing(0f, 1.2f) }, lp(top = 6))
+
+        body.addView(section("Nhắm dung lượng mục tiêu"), lp(top = 18))
+        val tmbEt = EditText(this).apply {
+            setText(if (targetMb > 0) fmtNum(targetMb) else ""); hint = "Tắt"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setTextColor(cTx); setHintTextColor(cMu); textSize = 15f; background = shape(cSv, 14)
+            setPadding(dp(16), dp(12), dp(16), dp(12)); maxLines = 1
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    targetMb = s.toString().replace(',', '.').toDoubleOrNull()?.takeIf { it > 0 } ?: 0.0
+                    prefs.edit().putFloat("tmb", targetMb.toFloat()).apply()
+                }
+            })
+        }
+        val tmbRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        tmbRow.addView(tmbEt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        tmbRow.addView(tv("MB", 14f, cMu, true).apply { setPadding(dp(12), 0, 0, 0) })
+        body.addView(tmbRow, lp(top = 8))
+        body.addView(tv("Bitrate được tính để mỗi video ra gần đúng dung lượng này (ghi đè mức nén, tự chọn Mbps và giới hạn bitrate). Video quá dài thì không đạt được vì có mức tối thiểu 0,5 Mbps.", 12f, cMu).apply { setLineSpacing(0f, 1.2f) }, lp(top = 6))
 
         body.addView(section("Giới hạn bitrate tối đa"), lp(top = 18))
         var refreshNote: () -> Unit = {}
@@ -460,7 +490,7 @@ class MainActivity : ComponentActivity() {
             else if (infos.isEmpty())
                 "Đang bật: mỗi video sẽ được đo riêng (độ phân giải, FPS, bitrate gốc) rồi tự chọn Mbps của nó."
             else "Đang bật, mỗi video một mức riêng:\n" + infos.take(8).joinToString("\n") { x ->
-                val rec = Planner.recommendMbps(x.srcW, x.srcH, effFps(x.srcFps), codecs[codecIdx].second, levelIdx, x.srcVideoBps)
+                val rec = Planner.recommendMbps(x.srcW, x.srcH, effFps(x.srcFps), codecs[codecIdx].second, levelIdx, x.srcVideoBps, encIdx >= 3 && speedIdx == 1)
                 "• ${x.name.take(28)}: ${fmtNum(if (capMbps > 0) Math.min(rec, capMbps) else rec)} Mbps"
             } + (if (infos.size > 8) "\n… và ${infos.size - 8} video khác" else "")
         }
@@ -513,8 +543,8 @@ class MainActivity : ComponentActivity() {
 
         body.addView(section("Bộ mã hoá"), lp(top = 18))
         body.addView(seg(encs, encIdx) { encIdx = it; prefs.edit().putInt("enc", it).apply() }, lp(top = 8))
-        hwTv = tv("", 12.5f, cMu); swTv = tv("", 12.5f, cMu); aomTv = tv("", 12.5f, cMu)
-        body.addView(hwTv, lp(top = 8)); body.addView(swTv, lp(top = 2)); body.addView(aomTv, lp(top = 2))
+        hwTv = tv("", 12.5f, cMu); swTv = tv("", 12.5f, cMu); aomTv = tv("", 12.5f, cMu); svtTv = tv("", 12.5f, cMu)
+        body.addView(hwTv, lp(top = 8)); body.addView(swTv, lp(top = 2)); body.addView(aomTv, lp(top = 2)); body.addView(svtTv, lp(top = 2))
 
         body.addView(section("Thư mục lưu"), lp(top = 18))
         val permTv = tv("", 12.5f, cMu).apply { setLineSpacing(0f, 1.2f) }
@@ -596,7 +626,7 @@ class MainActivity : ComponentActivity() {
         } else {
             ConvertService.jobs.filter { it.state == St.WAIT }.forEach {   // áp cài đặt hiện tại cho các file đang chờ
                 it.mime = codecs[codecIdx].second; it.fast = speedIdx == 1; it.outDir = outDir; it.deleteOriginal = delOrig
-                it.enc = encIdx; it.keepTime = keepTime; it.level = levelIdx; it.capMbps = capMbps; it.fps = fpsCap
+                it.enc = encIdx; it.keepTime = keepTime; it.level = levelIdx; it.capMbps = capMbps; it.targetMb = targetMb; it.fps = fpsCap
                 it.autoMbps = autoMbps; it.sameDir = sameDir
             }
             ConvertService.active = true

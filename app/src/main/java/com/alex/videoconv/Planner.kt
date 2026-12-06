@@ -38,6 +38,8 @@ object Levels {
     val names = listOf("Giữ chất lượng", "Cân bằng", "Nhỏ gọn")
     val factor = doubleArrayOf(1.15, 0.85, 0.60)
     val floorF = doubleArrayOf(1.0, 0.75, 0.5)
+    const val LIBAOM_CQ_LEVEL = 26   // cq-level (0..63) cho mức "Giữ chất lượng" của libaom ở chế độ chậm
+    const val SVT_CRF = 30           // CRF (1..63) cho mức "Giữ chất lượng" của SVT-AV1 ở chế độ chậm; thang CRF của SVT lệch khoảng +4 so với cq-level của libaom
 }
 
 class Plan(val bitrate: Int, val durSec: Double, val srcBytes: Long, val estBytes: Long,
@@ -52,7 +54,7 @@ object Planner {
 
     // Bitrate tự động theo video gốc (như planBitrate của bản HTML) + mức nén + giới hạn tối đa.
     // auto = true: MỖI video được đo riêng (độ phân giải, FPS thật, bitrate gốc) rồi tự chọn Mbps của riêng nó.
-    fun plan(ctx: Context, uri: Uri, mime: String, level: Int, capMbps: Double, auto: Boolean = false, capFps: Double = 0.0): Plan {
+    fun plan(ctx: Context, uri: Uri, mime: String, level: Int, capMbps: Double, auto: Boolean = false, capFps: Double = 0.0, libaomFast: Boolean = false, targetMb: Double = 0.0): Plan {
         var w = 0; var h = 0; var durMs = 0L; var size = 0L
         var srcMime = MimeTypes.VIDEO_H264; var hasAudio = false
         var frames = 0L; var fpsFmt = 0.0; var videoBps = 0.0
@@ -106,8 +108,12 @@ object Planner {
             val floor = w.toDouble() * h * 0.6 * effT * Levels.floorF[lv]
             br = Math.min(video, Math.max(floor, video * ratio * Levels.factor[lv]))
         }
-        if (auto && w > 0 && h > 0) br = recommendMbps(w, h, outFps, mime, lv, videoBps) * 1_000_000
-        if (capMbps > 0) br = Math.min(br, capMbps * 1_000_000)
+        if (auto && w > 0 && h > 0) br = recommendMbps(w, h, outFps, mime, lv, videoBps, libaomFast) * 1_000_000
+        if (targetMb > 0 && durMs > 0) {
+            // Nhắm dung lượng: bitrate = (dung lượng mục tiêu - âm thanh) / thời lượng, chừa ~3% cho phần đệm container
+            val sec0 = durMs / 1000.0
+            br = targetMb * 1048576.0 * 8 * 0.97 / sec0 - (if (hasAudio) 160_000.0 else 0.0)
+        } else if (capMbps > 0) br = Math.min(br, capMbps * 1_000_000)
         val bi = br.toInt().coerceIn(500_000, 80_000_000)
         val sec = durMs / 1000.0
         val est = if (durMs > 0) (bi * sec / 8 + (if (hasAudio) 160_000 * sec / 8 else 0.0)).toLong() else 0L
@@ -115,10 +121,14 @@ object Planner {
     }
 
     // Gợi ý Mbps theo độ phân giải, FPS, codec và mức nén; không vượt bitrate video gốc
-    fun recommendMbps(w: Int, h: Int, fps: Double, mime: String, level: Int, srcVideoBps: Double): Double {
+    // libaom REALTIME (cpu-used 9, CBR, không lookahead) nén kém hơn GOOD_QUALITY nhiều nên cần thêm bitrate
+    const val LIBAOM_FAST_FACTOR = 1.25
+
+    fun recommendMbps(w: Int, h: Int, fps: Double, mime: String, level: Int, srcVideoBps: Double, libaomFast: Boolean = false): Double {
         val ww = if (w > 0) w else 1920; val hh = if (h > 0) h else 1080; val ff = if (fps > 0) fps else 30.0
         val bpp = when (mime) { MimeTypes.VIDEO_H265 -> 0.105; MimeTypes.VIDEO_AV1 -> 0.09; else -> 0.15 }   // bit / điểm ảnh / khung
-        var m = ww.toDouble() * hh * ff * bpp * Levels.factor[level.coerceIn(0, 2)] / 0.85 / 1e6
+        val speedF = if (libaomFast && mime == MimeTypes.VIDEO_AV1) LIBAOM_FAST_FACTOR else 1.0
+        var m = ww.toDouble() * hh * ff * bpp * speedF * Levels.factor[level.coerceIn(0, 2)] / 0.85 / 1e6
         if (srcVideoBps > 0) m = Math.min(m, srcVideoBps / 1e6)
         m = m.coerceIn(1.0, 80.0)
         return if (m >= 10) Math.round(m).toDouble() else Math.round(m * 2) / 2.0
