@@ -37,7 +37,22 @@ jobs:
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" --install "cmake;3.22.1" "ndk;26.1.10909125"
-      - run: gradle assembleDebug --no-daemon
+      - name: Build APK
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon 2>&1 | tee build.log
+      - name: Tóm tắt lỗi (chỉ copy phần này gửi lại)
+        if: failure()
+        run: |
+          echo "=== Trình dịch ASM ==="; grep -n 'ASM compiler' build.log || echo "(không thấy dòng ASM compiler)"
+          echo "=== Dòng lỗi đầu tiên ==="
+          grep -n -m3 -A30 -E 'FAILED: |CMake Error|error:|fatal error' build.log | head -120 || true
+      - name: Lưu log đầy đủ
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
       - name: Thống kê ccache
         if: always()
         run: ccache -s || true
