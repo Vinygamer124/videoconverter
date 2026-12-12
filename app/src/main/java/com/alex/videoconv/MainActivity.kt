@@ -179,6 +179,40 @@ class MainActivity : ComponentActivity() {
         }
     }
     private val perm = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    // Trình chỉnh sửa (tách / xoá / tốc độ). editJob != null: đang sửa lại video đã có trong hàng đợi
+    private var editJob: Job? = null
+    private val pickEdit = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
+        if (u != null) {
+            try { contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+            editJob = null; openEditor(u, null)
+        }
+    }
+    private val editor = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+        val d = r.data
+        if (r.resultCode == RESULT_OK && d != null) onEdited(d)
+    }
+
+    private fun openEditor(u: Uri, segs: List<Clip>?) {
+        val i = Intent(this, EditorActivity::class.java).setData(u).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (segs != null) Edits.put(i, segs)
+        editor.launch(i)
+    }
+
+    private fun onEdited(d: Intent) {
+        val segs = Edits.get(d)
+        val j = editJob
+        if (j != null && j.state == St.WAIT) {
+            j.segs = segs; j.deleteOriginal = j.deleteOriginal && segs == null
+            j.estBytes = 0; j.srcBytes = 0
+        } else {
+            val u = d.getStringExtra("uri")?.let { Uri.parse(it) } ?: return
+            ConvertService.jobs.add(newJob(u).also { it.segs = segs; if (segs != null) it.deleteOriginal = false })
+            Toast.makeText(this, "Đã thêm vào hàng đợi, bấm Bắt đầu để xuất", Toast.LENGTH_LONG).show()
+        }
+        editJob = null
+        refreshEstimates(); render()
+    }
+
 
     // ---------- Tiện ích giao diện ----------
     private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
@@ -272,6 +306,10 @@ class MainActivity : ComponentActivity() {
         titles.addView(tv("Video Converter", 26f, cTx, true))
         titles.addView(tv("Nén & đổi codec ngay trên máy · v$ver", 12f, cMu))
         appBar.addView(titles, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        appBar.addView(tv("✂", 20f, cTx).apply {
+            gravity = Gravity.CENTER; background = ripOval(cSv); contentDescription = "Chỉnh sửa video"
+            setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); pickEdit.launch(arrayOf("video/*")) }
+        }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(8) })
         appBar.addView(ImageView(this).apply {
             setImageResource(R.drawable.ic_tune); setColorFilter(cTx); setPadding(dp(12), dp(12), dp(12), dp(12))
             background = ripOval(cSv); contentDescription = "Cài đặt"
@@ -397,8 +435,9 @@ class MainActivity : ComponentActivity() {
         Thread {
             waiting.forEach { j ->
                 if (j.state != St.WAIT) return@forEach
-                val p = Planner.plan(this, j.uri, mime, lv, cap, auto, fcap, aomFast, tmb)
+                val p = Planner.plan(this, j.uri, mime, lv, cap, auto, fcap, aomFast, tmb, j.segs?.let { Edits.outMs(it) } ?: 0L)
                 j.estBytes = p.estBytes; j.srcBytes = p.srcBytes; j.brMbps = p.bitrate / 1e6
+                j.segs?.let { sg -> if (p.srcDurSec > 0) j.srcBytes = (p.srcBytes * (Edits.keptMs(sg) / (p.srcDurSec * 1000.0))).toLong() }
                 j.srcFps = p.fps; j.srcW = p.w; j.srcH = p.h; j.srcVideoBps = p.srcVideoBps
                 if (j.thumb == null) j.thumb = Planner.thumb(this, j.uri)
                 runOnUiThread { render() }
@@ -625,7 +664,7 @@ class MainActivity : ComponentActivity() {
                 .setNegativeButton("Tiếp tục", null).show()
         } else {
             ConvertService.jobs.filter { it.state == St.WAIT }.forEach {   // áp cài đặt hiện tại cho các file đang chờ
-                it.mime = codecs[codecIdx].second; it.fast = speedIdx == 1; it.outDir = outDir; it.deleteOriginal = delOrig
+                it.mime = codecs[codecIdx].second; it.fast = speedIdx == 1; it.outDir = outDir; it.deleteOriginal = delOrig && it.segs == null
                 it.enc = encIdx; it.keepTime = keepTime; it.level = levelIdx; it.capMbps = capMbps; it.targetMb = targetMb; it.fps = fpsCap
                 it.autoMbps = autoMbps; it.sameDir = sameDir
             }
@@ -714,6 +753,10 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER; background = ripOval(Color.TRANSPARENT)
             setOnClickListener { ConvertService.jobs.remove(j); render() }
         }
+        val ed = tv("✂", 18f, cAc).apply {
+            gravity = Gravity.CENTER; background = ripOval(Color.TRANSPARENT)
+            setOnClickListener { if (j.state == St.WAIT) { editJob = j; openEditor(j.uri, j.segs) } }
+        }
         val root = LinearLayout(this@MainActivity).apply {
             gravity = Gravity.CENTER_VERTICAL; background = shape(cSf, 22); setPadding(dp(12), dp(12), dp(10), dp(12))
             elevation = if (night) 0f else dp(1).toFloat()
@@ -723,6 +766,7 @@ class MainActivity : ComponentActivity() {
             txt.addView(title); txt.addView(sub, lp(top = 2)); txt.addView(pb, lp(h = dp(5), top = 8))
             root.addView(img, LinearLayout.LayoutParams(dp(56), dp(56)).apply { marginEnd = dp(12) })
             root.addView(txt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            root.addView(ed, LinearLayout.LayoutParams(dp(40), dp(40)))
             root.addView(x, LinearLayout.LayoutParams(dp(40), dp(40)))
         }
 
@@ -736,7 +780,8 @@ class MainActivity : ComponentActivity() {
                     val est = if (j.estBytes > 0 && j.srcBytes > 0) "${humanSize(j.srcBytes)} → ≈ ${humanSize(j.estBytes)} (${deltaText(j.estBytes, j.srcBytes)})"
                               else if (j.srcBytes > 0) humanSize(j.srcBytes) else ""
                     val mb = if (j.brMbps > 0) " · " + String.format(java.util.Locale.US, "%.1f", j.brMbps) + " Mbps" else ""
-                    sub.text = (if (running) "Trong hàng đợi" else "Sẵn sàng") + (if (est.isNotEmpty()) "\n$est$mb" else "")
+                    sub.text = (if (running) "Trong hàng đợi" else "Sẵn sàng") + (if (est.isNotEmpty()) "\n$est$mb" else "") +
+                        (j.segs?.let { "\n✂ Đã chỉnh sửa: ${Edits.summary(it)}" } ?: "")
                     sub.setTextColor(cMu)
                 }
                 St.RUN -> {
@@ -760,6 +805,7 @@ class MainActivity : ComponentActivity() {
             pb.visibility = if (busy) View.VISIBLE else View.GONE
             if (busy) pb.set(pct / 100f, false)
             x.visibility = if (busy) View.GONE else View.VISIBLE
+            ed.visibility = if (j.state == St.WAIT) View.VISIBLE else View.GONE
         }
     }
 

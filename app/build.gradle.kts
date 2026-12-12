@@ -26,6 +26,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-ktx:1.9.2")
     implementation("androidx.media3:media3-transformer:1.6.1")
+    implementation("androidx.media3:media3-exoplayer:1.6.1")
     implementation("androidx.media3:media3-effect:1.6.1")
     implementation("androidx.media3:media3-common:1.6.1")
     implementation("androidx.media3:media3-decoder:1.6.1")

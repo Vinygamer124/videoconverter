@@ -36,6 +36,7 @@ class Job(
     var msg = ""
     var t0 = 0L; var wallStart = 0L
     var durSec = 0.0
+    var durSecSrc = 0.0         // thời lượng video gốc (giây)
     var srcBytes = 0L; var estBytes = 0L; var outBytes = 0L
     var enc = 0                 // 0 tự động, 1 phần cứng, 2 phần mềm, 3 libaom, 4 SVT-AV1
     var level = 1               // mức nén
@@ -47,6 +48,7 @@ class Job(
     var sameDir = false         // lưu cùng thư mục với video gốc (cần quyền toàn bộ file)
     var autoMbps = true         // mỗi video tự đo và chọn Mbps riêng
     var hasAudio = false; var tries = 0; var brMbps = 0.0
+    var segs: List<Clip>? = null   // chỉnh sửa (tách / xoá / tốc độ); null = giữ nguyên video
     @Volatile var verifying = false
     var tCreate = 0L; var tMod = 0L
     var savePct = 0; var saveEta = -1.0; var saveSpeed = 0.0
@@ -243,9 +245,10 @@ class ConvertService : Service() {
         }
         if (j.enc == 1 && info.hw.isEmpty()) { fail(j, "Máy không có encoder phần cứng cho $cn. Hãy đổi sang Tự động hoặc Phần mềm."); return }
         if (j.enc == 2 && info.sw.isEmpty()) { fail(j, "Máy không có encoder phần mềm cho $cn. Hãy đổi sang Tự động hoặc Phần cứng."); return }
-        val plan = Planner.plan(this, j.uri, j.mime, j.level, j.capMbps, j.autoMbps, j.fps, j.enc >= 3 && j.fast, j.targetMb)
+        val plan = Planner.plan(this, j.uri, j.mime, j.level, j.capMbps, j.autoMbps, j.fps, j.enc >= 3 && j.fast, j.targetMb, j.segs?.let { Edits.outMs(it) } ?: 0L)
         j.hasAudio = plan.hasAudio; j.brMbps = plan.bitrate / 1e6
-        j.durSec = plan.durSec; j.srcBytes = plan.srcBytes; j.estBytes = plan.estBytes
+        j.durSec = plan.durSec; j.durSecSrc = plan.srcDurSec; j.srcBytes = plan.srcBytes; j.estBytes = plan.estBytes
+        j.segs?.let { sg -> if (plan.srcDurSec > 0) j.srcBytes = (plan.srcBytes * (Edits.keptMs(sg) / (plan.srcDurSec * 1000.0))).toLong() }
         j.srcFps = plan.fps; j.srcW = plan.w; j.srcH = plan.h; j.srcVideoBps = plan.srcVideoBps
         j.szp.reset(plan.estBytes)
         if (plan.srcMime == MimeTypes.VIDEO_AV1 && !Enc.canDecode(MimeTypes.VIDEO_AV1)) {
@@ -369,15 +372,40 @@ class ConvertService : Service() {
         val edited = EditedMediaItem.Builder(MediaItem.fromUri(j.uri)).apply {
             if (dropFps > 0) setEffects(Effects(emptyList(), listOf(FrameDropEffect.createDefaultFrameDropEffect(dropFps.toFloat()))))
         }.build()
+        val segs = j.segs
         try {
             CrashGuard.mark(this, j.mime)      // nếu app chết ngay trong encoder, lần sau sẽ báo đúng nguyên nhân
-            t.start(edited, outPath)
+            if (segs == null) t.start(edited, outPath)
+            else t.start(buildComposition(j, segs, dropFps), outPath)
         } catch (e: Throwable) {
             CrashGuard.clear(this)
             fail(j, "Không khởi động được bộ mã hoá ${codecLabel(j.mime)}: ${e.message ?: e.javaClass.simpleName}")
             return
         }
         poll(t, j, my)
+    }
+
+
+    // Video đã chỉnh sửa: mỗi đoạn là một EditedMediaItem (cắt theo mốc + đổi tốc độ), nối theo thứ tự
+    private fun buildComposition(j: Job, segs: List<Clip>, dropFps: Double): Composition {
+        val srcEnd = (j.durSecSrc * 1000).toLong()
+        val items = segs.map { c ->
+            val clip = MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(c.s)
+                .setEndPositionMs(if (srcEnd > 0 && c.e >= srcEnd - 80) androidx.media3.common.C.TIME_END_OF_SOURCE else c.e)
+                .build()
+            val mi = MediaItem.Builder().setUri(j.uri).setClippingConfiguration(clip).build()
+            val audio = ArrayList<androidx.media3.common.audio.AudioProcessor>()
+            val video = ArrayList<androidx.media3.common.Effect>()
+            if (Math.abs(c.sp - 1f) > 0.001f) {
+                audio.add(androidx.media3.common.audio.SonicAudioProcessor().apply { setSpeed(c.sp); setPitch(1f) })
+                video.add(androidx.media3.effect.SpeedChangeEffect(c.sp))
+            }
+            if (dropFps > 0) video.add(FrameDropEffect.createDefaultFrameDropEffect(dropFps.toFloat()))
+            EditedMediaItem.Builder(mi).setEffects(Effects(audio, video)).build()
+        }
+        val seq = EditedMediaItemSequence.Builder(items[0]).apply { for (k in 1 until items.size) addItem(items[k]) }.build()
+        return Composition.Builder(seq).build()
     }
 
     // Gom message của cả chuỗi cause để hiện ra chuỗi lỗi gốc (vd. "libaom: aom_codec_encode: ...")
@@ -395,12 +423,12 @@ class ConvertService : Service() {
     private fun outName(j: Job): String {
         val base = j.name.substringBeforeLast('.')
         val tag = when (j.mime) { MimeTypes.VIDEO_H265 -> "h265"; MimeTypes.VIDEO_AV1 -> "av1"; else -> "h264" }
-        return "${base}_$tag.mp4"
+        return "${base}${if (j.segs != null) "_edit" else ""}_$tag.mp4"
     }
 
     private fun outFpsOf(j: Job): Double = if (j.fps > 0 && (j.srcFps <= 0 || j.fps < j.srcFps - 0.5)) j.fps else j.srcFps
 
-    private fun expect(j: Job) = Verify.Expect((j.durSec * 1000).toLong(), j.srcW, j.srcH, j.mime, j.hasAudio, outFpsOf(j))
+    private fun expect(j: Job) = Verify.Expect((j.durSec * 1000).toLong(), j.srcW, j.srcH, j.mime, j.hasAudio, if (j.segs != null) 0.0 else outFpsOf(j))
 
     // File mới không qua được kiểm tra: xoá file mới, giữ nguyên file gốc, làm lại tối đa 2 lần
     // (lần 1: qua file tạm trong bộ nhớ đệm, lần 2: bộ mã hoá phần mềm nếu máy có)

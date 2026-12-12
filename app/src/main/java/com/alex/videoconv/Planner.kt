@@ -44,7 +44,7 @@ object Levels {
 
 class Plan(val bitrate: Int, val durSec: Double, val srcBytes: Long, val estBytes: Long,
            val w: Int = 0, val h: Int = 0, val fps: Double = 0.0, val srcVideoBps: Double = 0.0,
-           val srcMime: String = MimeTypes.VIDEO_H264, val hasAudio: Boolean = false)
+           val srcMime: String = MimeTypes.VIDEO_H264, val hasAudio: Boolean = false, val srcDurSec: Double = 0.0)
 
 fun fmtFps(f: Double): String =
     if (Math.abs(f - Math.round(f)) < 0.05) Math.round(f).toString() else String.format(Locale.US, "%.2f", f)
@@ -54,7 +54,7 @@ object Planner {
 
     // Bitrate tự động theo video gốc (như planBitrate của bản HTML) + mức nén + giới hạn tối đa.
     // auto = true: MỖI video được đo riêng (độ phân giải, FPS thật, bitrate gốc) rồi tự chọn Mbps của riêng nó.
-    fun plan(ctx: Context, uri: Uri, mime: String, level: Int, capMbps: Double, auto: Boolean = false, capFps: Double = 0.0, libaomFast: Boolean = false, targetMb: Double = 0.0): Plan {
+    fun plan(ctx: Context, uri: Uri, mime: String, level: Int, capMbps: Double, auto: Boolean = false, capFps: Double = 0.0, libaomFast: Boolean = false, targetMb: Double = 0.0, outMsOverride: Long = 0L): Plan {
         var w = 0; var h = 0; var durMs = 0L; var size = 0L
         var srcMime = MimeTypes.VIDEO_H264; var hasAudio = false
         var frames = 0L; var fpsFmt = 0.0; var videoBps = 0.0
@@ -109,15 +109,16 @@ object Planner {
             br = Math.min(video, Math.max(floor, video * ratio * Levels.factor[lv]))
         }
         if (auto && w > 0 && h > 0) br = recommendMbps(w, h, outFps, mime, lv, videoBps, libaomFast) * 1_000_000
-        if (targetMb > 0 && durMs > 0) {
+        val outMs = if (outMsOverride > 0) outMsOverride else durMs   // video đã chỉnh sửa: dùng thời lượng sau chỉnh
+        if (targetMb > 0 && outMs > 0) {
             // Nhắm dung lượng: bitrate = (dung lượng mục tiêu - âm thanh) / thời lượng, chừa ~3% cho phần đệm container
-            val sec0 = durMs / 1000.0
+            val sec0 = outMs / 1000.0
             br = targetMb * 1048576.0 * 8 * 0.97 / sec0 - (if (hasAudio) 160_000.0 else 0.0)
         } else if (capMbps > 0) br = Math.min(br, capMbps * 1_000_000)
         val bi = br.toInt().coerceIn(500_000, 80_000_000)
-        val sec = durMs / 1000.0
-        val est = if (durMs > 0) (bi * sec / 8 + (if (hasAudio) 160_000 * sec / 8 else 0.0)).toLong() else 0L
-        return Plan(bi, sec, size, est, w, h, fps, videoBps, srcMime, hasAudio)
+        val sec = outMs / 1000.0
+        val est = if (outMs > 0) (bi * sec / 8 + (if (hasAudio) 160_000 * sec / 8 else 0.0)).toLong() else 0L
+        return Plan(bi, sec, size, est, w, h, fps, videoBps, srcMime, hasAudio, durMs / 1000.0)
     }
 
     // Gợi ý Mbps theo độ phân giải, FPS, codec và mức nén; không vượt bitrate video gốc
