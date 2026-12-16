@@ -2,6 +2,7 @@ package com.alex.videoconv
 
 import android.content.Context
 import android.media.MediaExtractor
+import android.graphics.Bitmap
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -13,7 +14,63 @@ import java.nio.ByteBuffer
  * err != null: file hỏng (xoá file mới, làm lại). warn != null: file dùng được nhưng nên giữ file gốc.
  */
 object Verify {
-    class Expect(val durMs: Long, val w: Int, val h: Int, val mime: String, val hasAudio: Boolean, val fps: Double)
+    /** Dấu hiệu trong thông báo lỗi: encoder trả về khung xanh lá đặc (dữ liệu YUV toàn 0). */
+    const val GREEN_TAG = "khung hình xanh lá"
+
+    // Khung YUV toàn 0 giải mã ra RGB ≈ (0, 135, 0): xanh lá đặc, gần như không có chi tiết.
+    private fun flatGreen(b: Bitmap): Boolean {
+        val w = b.width; val h = b.height
+        if (w <= 0 || h <= 0) return false
+        val px = IntArray(w * h); b.getPixels(px, 0, w, 0, 0, w, h)
+        var sr = 0L; var sg = 0L; var sb = 0L; var sgg = 0L
+        for (p in px) {
+            val r = (p shr 16) and 255; val g = (p shr 8) and 255; val bl = p and 255
+            sr += r; sg += g; sb += bl; sgg += g.toLong() * g
+        }
+        val n = px.size
+        val mr = sr.toDouble() / n; val mg = sg.toDouble() / n; val mb = sb.toDouble() / n
+        val varG = sgg.toDouble() / n - mg * mg
+        return mg > 80 && mr < 50 && mb < 50 && varG < 100.0
+    }
+
+    // Lấy khung chính xác (không phải khung chính/sync) ở thời điểm t, thu nhỏ để kiểm tra nhanh
+    private fun scaledFrame(r: MediaMetadataRetriever, t: Long): Bitmap? =
+        try { r.getScaledFrameAtTime(t, MediaMetadataRetriever.OPTION_CLOSEST, 64, 64) } catch (_: Throwable) { null }
+
+    /** Trả về thông báo lỗi nếu có khung xanh lá đặc ở file mới mà video gốc không có, ngược lại null. */
+    private fun checkGreen(ctx: Context, uri: Uri?, file: File?, exp: Expect, durUs: Long, strict: Boolean, cancelled: () -> Boolean): String? {
+        if (durUs <= 0) return null
+        val out = MediaMetadataRetriever()
+        val src = if (exp.src != null) MediaMetadataRetriever() else null
+        try {
+            if (file != null) out.setDataSource(file.absolutePath) else out.setDataSource(ctx, uri!!)
+            try { src?.setDataSource(ctx, exp.src!!) } catch (_: Throwable) {}
+            val n = if (strict) 14 else 8
+            var bad = 0; var tested = 0
+            for (k in 1..n) {
+                if (cancelled()) return null
+                // lệch nhẹ để không trùng khung chính; ba khung liền nhau ở một điểm để bắt kiểu "1 đúng, 2 sai"
+                val t = (durUs * k / (n + 1) + 41_000L).coerceAtMost((durUs - 1_000).coerceAtLeast(0))
+                val b = scaledFrame(out, t) ?: continue
+                tested++
+                val g = flatGreen(b); b.recycle()
+                if (!g) continue
+                // video gốc cũng xanh lá đặc ở đây thì không tính là lỗi
+                val sb = if (src != null) scaledFrame(src, t) else null
+                val srcGreen = sb != null && flatGreen(sb)
+                sb?.recycle()
+                if (!srcGreen) bad++
+            }
+            if (tested > 0 && bad > 0) return "$GREEN_TAG ($bad/$tested mẫu kiểm tra)"
+        } catch (_: Throwable) {
+        } finally {
+            try { out.release() } catch (_: Exception) {}
+            try { src?.release() } catch (_: Exception) {}
+        }
+        return null
+    }
+
+    class Expect(val durMs: Long, val w: Int, val h: Int, val mime: String, val hasAudio: Boolean, val fps: Double, val src: Uri? = null)
     class Result(val err: String?, val warn: String?)
 
     fun check(ctx: Context, uri: Uri?, file: File?, exp: Expect, strict: Boolean, cancelled: () -> Boolean): Result {
@@ -108,6 +165,18 @@ object Verify {
             } finally {
                 try { r.release() } catch (_: Exception) {}
             }
+        }
+
+        // Kiểm tra nội dung: encoder phần cứng có máy trả về khung xanh lá đặc nhưng vẫn "giải mã được" nên các bước trên không bắt được
+        if (cancelled()) return Result(null, null)
+        if (Enc.canDecode(exp.mime)) {
+            val r = MediaMetadataRetriever()
+            val durUs = try {
+                if (file != null) r.setDataSource(file.absolutePath) else r.setDataSource(ctx, uri!!)
+                (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: exp.durMs) * 1000
+            } catch (_: Exception) { 0L } finally { try { r.release() } catch (_: Exception) {} }
+            val g = checkGreen(ctx, uri, file, exp, durUs, strict, cancelled)
+            if (g != null) return Result(g, null)
         }
         return Result(null, warns.takeIf { it.isNotEmpty() }?.joinToString("; "))
     }

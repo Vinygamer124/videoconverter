@@ -74,6 +74,8 @@ fun clockText(ms: Long): String = SimpleDateFormat("HH:mm", Locale.getDefault())
 
 private class StopEx : Exception()
 
+private const val USE_PERF_PARAMS = false
+
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class ConvertService : Service() {
     companion object {
@@ -321,7 +323,9 @@ class ConvertService : Service() {
             .setBitrateMode(chk?.bitrateMode ?: if (j.fast) MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
                             else MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
         // AV1: không ép operating-rate/priority vì một số encoder AV1 xử lý sai và làm app dừng đột ngột
-        if (j.mime != MimeTypes.VIDEO_AV1) {
+        // Mặc định TẮT: operating-rate tối đa + priority 1 làm encoder phần cứng của một số máy (Samsung/Exynos) xuất khung xanh lá đặc
+        // khi quay màn hình (VFR). Đặt USE_PERF_PARAMS = true nếu muốn thử lại để encode nhanh hơn.
+        if (USE_PERF_PARAMS && j.mime != MimeTypes.VIDEO_AV1) {
             try {
                 vb.javaClass.getMethod("setEncoderPerformanceParameters", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
                     .invoke(vb, Short.MAX_VALUE.toInt(), 1)
@@ -428,7 +432,7 @@ class ConvertService : Service() {
 
     private fun outFpsOf(j: Job): Double = if (j.fps > 0 && (j.srcFps <= 0 || j.fps < j.srcFps - 0.5)) j.fps else j.srcFps
 
-    private fun expect(j: Job) = Verify.Expect((j.durSec * 1000).toLong(), j.srcW, j.srcH, j.mime, j.hasAudio, if (j.segs != null) 0.0 else outFpsOf(j))
+    private fun expect(j: Job) = Verify.Expect((j.durSec * 1000).toLong(), j.srcW, j.srcH, j.mime, j.hasAudio, if (j.segs != null) 0.0 else outFpsOf(j), if (j.segs == null) j.uri else null)
 
     // File mới không qua được kiểm tra: xoá file mới, giữ nguyên file gốc, làm lại tối đa 2 lần
     // (lần 1: qua file tạm trong bộ nhớ đệm, lần 2: bộ mã hoá phần mềm nếu máy có)
@@ -440,7 +444,8 @@ class ConvertService : Service() {
         j.state = St.RUN
         restartClock(j)
         j.msg = "File mới bị lỗi ($why), đang mã hoá lại. "
-        if (j.tries == 2 && j.enc < 2) {
+        // Khung xanh lá là lỗi của encoder phần cứng: làm lại qua file tạm vô nghĩa, đổi sang phần mềm ngay từ lần 1
+        if ((j.tries == 2 || why.contains(Verify.GREEN_TAG)) && j.enc < 2 && !forceSw) {
             val sw = Enc.preflight(j.mime, 2, j.srcW, j.srcH, outFpsOf(j), curBr, false)
             if (sw.ok) { curChk = sw; forceSw = true; j.msg += "Đổi sang bộ mã hoá phần mềm. " }
         }
