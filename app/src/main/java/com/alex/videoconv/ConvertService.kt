@@ -95,6 +95,7 @@ class ConvertService : Service() {
     private var fileTmp: File? = null      // file tạm ghi thẳng trong thư mục đích (chế độ toàn bộ file)
     private var fileFin: File? = null
     private var forceSw = false
+    private var forceSwDec = false   // ép bộ GIẢI MÃ phần mềm (khi file mới ra khung xanh lá dù đã đổi encoder)
     private var pfd: ParcelFileDescriptor? = null
     private var target: Uri? = null
     private var direct = false
@@ -232,7 +233,7 @@ class ConvertService : Service() {
         current = j
         val now = SystemClock.elapsedRealtime()
         j.state = St.RUN; j.progress = 0; j.msg = ""; j.t0 = now; j.wallStart = System.currentTimeMillis()
-        j.tries = 0; j.verifying = false; forceSw = false
+        j.tries = 0; j.verifying = false; forceSw = false; forceSwDec = false
         j.eta.reset(now)
         if (!session.contains(j)) session.add(j)
         update(j)
@@ -346,6 +347,7 @@ class ConvertService : Service() {
         val t = Transformer.Builder(this)
             .setVideoMimeType(j.mime)
             .setEncoderFactory(enc)
+            .apply { if (forceSwDec) setAssetLoaderFactory(softDecoderLoader()) }
             .apply { if (j.enc >= 3) { setMuxerFactory(InAppMp4Muxer.Factory()); setMaxDelayBetweenMuxerSamplesMs(androidx.media3.common.C.TIME_UNSET) } }
             .addListener(object : Transformer.Listener {
                 override fun onCompleted(c: Composition, r: ExportResult) {
@@ -434,6 +436,17 @@ class ConvertService : Service() {
 
     private fun expect(j: Job) = Verify.Expect((j.durSec * 1000).toLong(), j.srcW, j.srcH, j.mime, j.hasAudio, if (j.segs != null) 0.0 else outFpsOf(j), if (j.segs == null) j.uri else null)
 
+    // Asset loader chỉ dùng decoder phần mềm (c2.android.*/OMX.google.*); không có thì dùng mặc định
+    private fun softDecoderLoader(): AssetLoader.Factory {
+        val sel = androidx.media3.exoplayer.mediacodec.MediaCodecSelector { mime, secure, tunneling ->
+            val all = androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
+            val sw = all.filter { it.softwareOnly }
+            if (sw.isNotEmpty()) sw else all
+        }
+        val df = DefaultDecoderFactory.Builder(this).setMediaCodecSelector(sel).setEnableDecoderFallback(true).build()
+        return DefaultAssetLoaderFactory(this, df, androidx.media3.common.util.Clock.DEFAULT)
+    }
+
     // File mới không qua được kiểm tra: xoá file mới, giữ nguyên file gốc, làm lại tối đa 2 lần
     // (lần 1: qua file tạm trong bộ nhớ đệm, lần 2: bộ mã hoá phần mềm nếu máy có)
     private fun retryAfterBad(j: Job, why: String) {
@@ -444,8 +457,14 @@ class ConvertService : Service() {
         j.state = St.RUN
         restartClock(j)
         j.msg = "File mới bị lỗi ($why), đang mã hoá lại. "
-        // Khung xanh lá là lỗi của encoder phần cứng: làm lại qua file tạm vô nghĩa, đổi sang phần mềm ngay từ lần 1
-        if ((j.tries == 2 || why.contains(Verify.GREEN_TAG)) && j.enc < 2 && !forceSw) {
+        if (why.contains(Verify.GREEN_TAG)) {
+            // Khung xanh lá: lần 1 đổi bộ giải mã sang phần mềm; lần 2 đổi cả bộ mã hoá sang phần mềm
+            forceSwDec = true; j.msg += "Đổi sang bộ giải mã phần mềm. "
+            if (j.tries >= 2 && j.enc < 2 && !forceSw) {
+                val sw = Enc.preflight(j.mime, 2, j.srcW, j.srcH, outFpsOf(j), curBr, false)
+                if (sw.ok) { curChk = sw; forceSw = true; j.msg += "Đổi sang bộ mã hoá phần mềm. " }
+            }
+        } else if (j.tries == 2 && j.enc < 2) {
             val sw = Enc.preflight(j.mime, 2, j.srcW, j.srcH, outFpsOf(j), curBr, false)
             if (sw.ok) { curChk = sw; forceSw = true; j.msg += "Đổi sang bộ mã hoá phần mềm. " }
         }
