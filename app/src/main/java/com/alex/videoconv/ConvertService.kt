@@ -221,7 +221,7 @@ class ConvertService : Service() {
         stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
     }
 
-    private fun cancelFfmpeg() { ffSession?.let { FFmpegKit.cancel(it.sessionId) }; ffSession = null }
+    private fun cancelFfmpeg() { ffSession?.let { FFmpegKit.cancel(it.getSessionId()) }; ffSession = null }
 
     private fun discardOutput() {
         CrashGuard.clear(this)
@@ -446,9 +446,9 @@ class ConvertService : Service() {
             main.post {
                 if (runId != my) return@post
                 ffSession = null
-                if (ReturnCode.isSuccess(s.returnCode)) {
+                if (ReturnCode.isSuccess(s.getReturnCode())) {
                     if (part != null && fin != null) completeFile(j, part, fin, my) else saveFromTmp(j, wasTmp!!, my)
-                } else fail(j, "Lỗi FFmpeg:\n" + s.allLogsAsString.takeLast(400))
+                } else fail(j, "Lỗi FFmpeg:\n" + s.getAllLogsAsString().takeLast(400))
             }
         }, null, { st ->
             main.post {
