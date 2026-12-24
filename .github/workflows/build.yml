@@ -3,6 +3,8 @@ on: [push, workflow_dispatch]
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
+permissions:
+  contents: write
 env:
   USE_CCACHE: "1"
   CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -40,7 +42,7 @@ jobs:
       - name: Build APK
         run: |
           set -o pipefail
-          gradle assembleDebug --no-daemon 2>&1 | tee build.log
+          gradle assembleRelease --no-daemon 2>&1 | tee build.log
       - name: Tóm tắt lỗi (chỉ copy phần này gửi lại)
         if: failure()
         run: |
@@ -56,7 +58,19 @@ jobs:
       - name: Thống kê ccache
         if: always()
         run: ccache -s || true
+      - name: Đặt tên APK theo app + phiên bản
+        run: |
+          VERSION="1.4.${GITHUB_RUN_NUMBER}"
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/VideoConverter-${VERSION}.apk"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
-          name: VideoConv-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: VideoConverter-${{ env.VERSION }}
+          path: dist/*.apk
+      - name: Tạo Release (GitHub tự kèm Source code zip / tar.gz)
+        if: github.ref_name == github.event.repository.default_branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v${VERSION}" dist/*.apk --target "$GITHUB_SHA" --title "Video Converter ${VERSION}" --generate-notes

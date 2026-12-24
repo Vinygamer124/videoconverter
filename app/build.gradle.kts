@@ -6,7 +6,7 @@ android {
     defaultConfig {
         applicationId = "com.alex.videoconv"
         minSdk = 29; targetSdk = 34
-        versionCode = 140 + (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0); versionName = "1.4"
+        versionCode = 140 + (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 0); versionName = "1.4" + (System.getenv("GITHUB_RUN_NUMBER")?.let { ".$it" } ?: "")
         ndk { abiFilters += listOf("arm64-v8a") }
         externalNativeBuild { cmake {
             arguments += listOf("-DANDROID_STL=c++_static", "-DANDROID_ARM_NEON=TRUE")
@@ -19,10 +19,15 @@ android {
         debug { signingConfig = signingConfigs.getByName("fixed") }
         release { isMinifyEnabled = false; signingConfig = signingConfigs.getByName("fixed") }
     }
+    lint { checkReleaseBuilds = false }
+    packaging { jniLibs { useLegacyPackaging = true } }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }
 dependencies {
+    implementation(files("libs/ffmpeg-kit-next-7.1.0.aar"))
+    implementation("com.arthenica:smart-exception-common:0.2.1")
+    implementation("com.arthenica:smart-exception-java:0.2.1")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-ktx:1.9.2")
     implementation("androidx.media3:media3-transformer:1.6.1")

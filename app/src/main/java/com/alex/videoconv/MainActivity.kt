@@ -111,7 +111,7 @@ class MaxScroll(ctx: Context, private val maxH: Int) : ScrollView(ctx) {
 class MainActivity : ComponentActivity() {
     private val codecs = listOf("H.264" to MimeTypes.VIDEO_H264, "H.265" to MimeTypes.VIDEO_H265, "AV1" to MimeTypes.VIDEO_AV1)
     private val speeds = listOf("Chuẩn", "Nhanh")
-    private val encs = listOf("Tự động", "Phần cứng", "Phần mềm", "libaom", "SVT-AV1")
+    private val encs = listOf("Phần mềm", "Phần mềm", "Phần mềm", "libaom", "SVT-AV1")
 
     private val night by lazy { (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES }
     private val cBg by lazy { if (night) 0xFF0B0D11.toInt() else 0xFFF3F4F8.toInt() }
@@ -414,7 +414,7 @@ class MainActivity : ComponentActivity() {
             if (names.isEmpty()) { t.text = "$label: ✗ không hỗ trợ $cn"; t.setTextColor(cEr) }
             else { t.text = "$label: ✓ ${names.first()}" + (if (names.size > 1) " (+${names.size - 1})" else ""); t.setTextColor(cOk) }
         }
-        line(hwTv, "Phần cứng", info.hw); line(swTv, "Phần mềm", info.sw)
+        line(swTv, "Phần mềm", info.sw)
         aomTv?.let {
             if (codecs[codecIdx].second != MimeTypes.VIDEO_AV1) { it.text = "libaom: chỉ dùng cho AV1"; it.setTextColor(cMu) }
             else if (!AomNative.available()) { it.text = "libaom: ✗ cần chip arm64"; it.setTextColor(cEr) }
@@ -581,7 +581,7 @@ class MainActivity : ComponentActivity() {
         body.addView(tv("Chuẩn: ưu tiên chất lượng · Nhanh: bitrate cố định, mã hoá nhanh hơn, dung lượng có thể nhỉnh hơn.", 12f, cMu).apply { setLineSpacing(0f, 1.2f) }, lp(top = 6))
 
         body.addView(section("Bộ mã hoá"), lp(top = 18))
-        body.addView(seg(encs, encIdx) { encIdx = it; prefs.edit().putInt("enc", it).apply() }, lp(top = 8))
+        body.addView(seg(listOf("Phần mềm", "libaom", "SVT-AV1"), if (encIdx < 3) 0 else encIdx - 2) { encIdx = if (it == 0) 0 else it + 2; prefs.edit().putInt("enc", encIdx).apply() }, lp(top = 8))
         hwTv = tv("", 12.5f, cMu); swTv = tv("", 12.5f, cMu); aomTv = tv("", 12.5f, cMu); svtTv = tv("", 12.5f, cMu)
         body.addView(hwTv, lp(top = 8)); body.addView(swTv, lp(top = 2)); body.addView(aomTv, lp(top = 2)); body.addView(svtTv, lp(top = 2))
 
@@ -608,7 +608,7 @@ class MainActivity : ComponentActivity() {
             setOnClickListener { outDir = null; sameDir = false; prefs.edit().remove("outDir").putBoolean("same", false).apply(); updateFolder(); updateChip() }
         })
 
-        body.addView(switchRow("Tự xoá file gốc", "Chỉ xoá sau khi file mới qua kiểm tra: đủ khung hình, đủ thời lượng, giải mã được", delOrig) { b, on ->
+        body.addView(switchRow("Tự xoá file gốc", "Chỉ xoá khi file mới lưu xong và đủ thời lượng", delOrig) { b, on ->
             if (on) {
                 AlertDialog.Builder(this).setTitle("Bật tự xoá file gốc?")
                     .setMessage("Video gốc sẽ bị xoá vĩnh viễn sau khi chuyển đổi xong. Áp dụng khi bấm Bắt đầu.")
@@ -648,7 +648,7 @@ class MainActivity : ComponentActivity() {
             prefs.edit().putBoolean("askedAll", true).apply()
             AlertDialog.Builder(this).setTitle("Cấp quyền truy cập toàn bộ file")
                 .setMessage("Không có quyền này, Android chỉ cho app ghi qua bộ nhớ đệm rồi chép lại, dễ lỗi và chậm.\n\n" +
-                    "Cấp quyền để app ghi thẳng vào thư mục của video gốc, kiểm tra kỹ rồi mới thay file gốc.\n\n" +
+                    "Cấp quyền để app ghi thẳng vào thư mục của video gốc, lưu xong mới thay file gốc.\n\n" +
                     "Bấm “Cấp quyền”, bật công tắc cho app này rồi quay lại bấm Bắt đầu.")
                 .setPositiveButton("Cấp quyền") { _, _ -> Storage.requestAll(this) }
                 .setNegativeButton("Bỏ qua") { _, _ -> onMainClick() }
@@ -708,7 +708,7 @@ class MainActivity : ComponentActivity() {
         val cn = codecs.firstOrNull { it.second == r.mime }?.first ?: "video"
         val msg = when (r.kind) {
             1 -> "Lần trước app dừng đột ngột (crash) khi đang mã hoá $cn." +
-                (if (r.mime == MimeTypes.VIDEO_AV1) "\n\nMình đã chuyển về H.265. Muốn thử lại AV1: chọn bộ mã hoá “Phần mềm” hoặc giảm FPS trong Cài đặt." else "")
+                (if (r.mime == MimeTypes.VIDEO_AV1) "\n\nMình đã chuyển về H.265. Muốn thử lại AV1: chọn bộ mã hoá libaom / SVT-AV1 hoặc giảm FPS trong Cài đặt." else "")
             2 -> "Lần trước app bị hệ thống tắt khi đang mã hoá $cn (thiếu RAM hoặc bị giới hạn nền), không phải lỗi codec.\n\nHãy giữ nguyên quyền chạy nền và khoá app trong màn hình đa nhiệm."
             else -> "Lần trước app dừng giữa lúc mã hoá $cn, chưa rõ nguyên nhân."
         } + (if (r.detail.isNotEmpty()) "\n\nChi tiết: ${r.detail}" else "")
@@ -720,7 +720,7 @@ class MainActivity : ComponentActivity() {
         val i = Enc.list(MimeTypes.VIDEO_AV1)
         val m = when {
             i.hw.isEmpty() && i.sw.isEmpty() -> "Máy không có encoder AV1. Hãy dùng H.265 hoặc H.264."
-            CrashGuard.av1Bad(this) -> "AV1 từng làm app dừng đột ngột trên máy này. Nên dùng H.265, hoặc thử bộ mã hoá “Phần mềm”."
+            CrashGuard.av1Bad(this) -> "AV1 từng làm app dừng đột ngột trên máy này. Nên dùng H.265, hoặc thử libaom / SVT-AV1."
             else -> return
         }
         Toast.makeText(this, m, Toast.LENGTH_LONG).show()
@@ -790,7 +790,7 @@ class MainActivity : ComponentActivity() {
                     sub.setTextColor(cAc)
                 }
                 St.SAVE -> {
-                    sub.text = if (j.verifying) "Đang kiểm tra file mới…" else "Đang lưu · $pct%" + (if (j.saveSpeed > 0) " · %.0f MB/s".format(j.saveSpeed) else "") +
+                    sub.text = if (j.verifying) "Đang hoàn tất…" else "Đang lưu · $pct%" + (if (j.saveSpeed > 0) " · %.0f MB/s".format(j.saveSpeed) else "") +
                         (if (j.saveEta >= 0) " · còn ${fmtDur(j.saveEta)}" else "")
                     sub.setTextColor(cAc)
                 }

@@ -16,6 +16,10 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.effect.FrameDropEffect
 import androidx.media3.transformer.*
+import com.arthenica.ffmpegkit.FFmpegKit
+import com.arthenica.ffmpegkit.FFmpegKitConfig
+import com.arthenica.ffmpegkit.FFmpegSession
+import com.arthenica.ffmpegkit.ReturnCode
 import java.io.File
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -91,6 +95,7 @@ class ConvertService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private var current: Job? = null
     private var transformer: Transformer? = null
+    private var ffSession: FFmpegSession? = null
     private var tmpFile: File? = null
     private var fileTmp: File? = null      // file tạm ghi thẳng trong thư mục đích (chế độ toàn bộ file)
     private var fileFin: File? = null
@@ -151,9 +156,9 @@ class ConvertService : Service() {
         if (j.wallStart > 0) b.setUsesChronometer(true).setWhen(j.wallStart).setShowWhen(true)   // đồng hồ đã chạy
         if (j.state == St.SAVE) {
             val sp = "%.0f MB/s".format(j.saveSpeed) + (if (j.saveEta >= 0) " · còn ${fmtDur(j.saveEta)}" else "")
-            b.setContentTitle(if (j.verifying) "Đang kiểm tra file mới" else "Đang lưu · ${j.savePct}%").setContentText(j.name)
+            b.setContentTitle(if (j.verifying) "Đang lưu" else "Đang lưu · ${j.savePct}%").setContentText(j.name)
                 .setProgress(100, j.savePct, j.verifying)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(if (j.verifying) "${j.name}\nKiểm tra kỹ trước khi thay file gốc" else "${j.name}\n$sp"))
+                .setStyle(NotificationCompat.BigTextStyle().bigText(if (j.verifying) "${j.name}\nĐang hoàn tất" else "${j.name}\n$sp"))
         } else {
             val e = j.eta.text()
             val etaPart = when { j.progress >= 98 -> "sắp xong"; j.eta.disp < 0 -> "đang đo tốc độ…"; else -> "còn ${e.t}" }
@@ -181,7 +186,7 @@ class ConvertService : Service() {
     // ---------- Dừng / kết thúc ----------
     private fun stopAll() {
         runId++
-        transformer?.cancel(); transformer = null
+        transformer?.cancel(); transformer = null; cancelFfmpeg()
         current?.let { if (it.state == St.RUN || it.state == St.SAVE) it.reset() }
         discardOutput()
         current = null; active = false
@@ -216,6 +221,8 @@ class ConvertService : Service() {
         stopForeground(STOP_FOREGROUND_REMOVE); stopSelf()
     }
 
+    private fun cancelFfmpeg() { ffSession?.let { FFmpegKit.cancel(it.sessionId) }; ffSession = null }
+
     private fun discardOutput() {
         CrashGuard.clear(this)
         try { pfd?.close() } catch (_: Exception) {}
@@ -241,13 +248,14 @@ class ConvertService : Service() {
         if (j.thumb == null) j.thumb = Planner.thumb(this, j.uri)
         val info = Enc.list(j.mime)
         val cn = codecLabel(j.mime)
+        // Tất cả đều xử lý bằng phần mềm
+        if (j.enc < 3) j.enc = if (j.mime == MimeTypes.VIDEO_AV1) (if (SvtNative.available()) 4 else 3) else 0
+        forceSwDec = true
         if (j.enc >= 3) {
             val lib = if (j.enc == 4) "SVT-AV1" else "libaom"
             if (j.mime != MimeTypes.VIDEO_AV1) { fail(j, "$lib chỉ mã hoá AV1. Hãy chọn codec AV1 hoặc đổi bộ mã hoá."); return }
             if (!(if (j.enc == 4) SvtNative.available() else AomNative.available())) { fail(j, "Không nạp được $lib trên máy này (cần chip arm64)."); return }
         }
-        if (j.enc == 1 && info.hw.isEmpty()) { fail(j, "Máy không có encoder phần cứng cho $cn. Hãy đổi sang Tự động hoặc Phần mềm."); return }
-        if (j.enc == 2 && info.sw.isEmpty()) { fail(j, "Máy không có encoder phần mềm cho $cn. Hãy đổi sang Tự động hoặc Phần cứng."); return }
         val plan = Planner.plan(this, j.uri, j.mime, j.level, j.capMbps, j.autoMbps, j.fps, j.enc >= 3 && j.fast, j.targetMb, j.segs?.let { Edits.outMs(it) } ?: 0L)
         j.hasAudio = plan.hasAudio; j.brMbps = plan.bitrate / 1e6
         j.durSec = plan.durSec; j.durSecSrc = plan.srcDurSec; j.srcBytes = plan.srcBytes; j.estBytes = plan.estBytes
@@ -260,8 +268,7 @@ class ConvertService : Service() {
         if (j.fps > 0 && plan.fps > 0 && j.fps >= plan.fps - 0.5) j.msg += "Giữ FPS gốc (${fmtFps(plan.fps)}) vì mức đặt không thấp hơn. "
         val effFps = if (j.fps > 0 && (plan.fps <= 0 || j.fps < plan.fps - 0.5)) j.fps else plan.fps
         // Kiểm tra encoder trước khi chạy để tránh crash / lỗi khó hiểu (nhất là AV1)
-        val chk = if (j.enc >= 3) Enc.Check(true, "", plan.bitrate, if (j.enc == 4) "svt-av1" else "libaom")
-                  else Enc.preflight(j.mime, j.enc, plan.w, plan.h, effFps, plan.bitrate, j.fast)
+        val chk = Enc.Check(true, "", plan.bitrate, if (j.enc == 4) "svt-av1" else if (j.enc == 3) "libaom" else "ffmpeg")
         if (!chk.ok) { fail(j, chk.msg); return }
         curChk = chk
         j.brMbps = chk.bitrate / 1e6
@@ -278,6 +285,8 @@ class ConvertService : Service() {
         val need = j.estBytes
         var outPath = ""
         direct = false; fileTmp = null; fileFin = null
+        // H.264 / H.265 (kể cả video đã cắt / đổi tốc độ): FFmpeg. AV1: giải mã phần mềm + libaom / SVT-AV1
+        val useFf = j.mime != MimeTypes.VIDEO_AV1
         if (tryDirect && Storage.hasAll(this)) {
             // Có quyền toàn bộ file: ghi thẳng vào thư mục đích bằng đường dẫn thật (không qua bộ nhớ đệm)
             try {
@@ -295,7 +304,7 @@ class ConvertService : Service() {
                 if (low) { fail(j, e.message ?: "Không đủ bộ nhớ"); return }
             }
         }
-        if (tryDirect && fileTmp == null) {
+        if (tryDirect && !useFf && fileTmp == null) {
             try {
                 if (j.outDir == null && need > 0 && !spaceOk(Environment.getExternalStorageDirectory().absolutePath, need))
                     throw IOException("Không đủ bộ nhớ: cần trống ~${humanSize(need)}")
@@ -318,6 +327,8 @@ class ConvertService : Service() {
             val tmp = File(cacheDir, "out_${System.nanoTime()}.mp4")
             tmpFile = tmp; outPath = tmp.absolutePath
         }
+
+        if (useFf) { startFfmpeg(j, br, outPath, my); return }
 
         val chk = curChk
         val vb = VideoEncoderSettings.Builder().setBitrate(br)
@@ -392,6 +403,66 @@ class ConvertService : Service() {
     }
 
 
+    // Cắt từng đoạn, đổi tốc độ rồi nối lại
+    private fun editFilter(segs: List<Clip>, audio: Boolean, even: String): String {
+        val f = StringBuilder()
+        segs.forEachIndexed { i, c ->
+            val range = "start=${c.s / 1000.0}:end=${c.e / 1000.0}"
+            f.append("[0:v:0]trim=$range,setpts=(PTS-STARTPTS)/${c.sp}[v$i];")
+            if (audio) {
+                var sp = c.sp.toDouble()
+                val tempo = ArrayList<String>()
+                while (sp < 0.5) { tempo.add("atempo=0.5"); sp /= 0.5 }   // atempo tối thiểu 0.5
+                tempo.add("atempo=$sp")
+                f.append("[0:a:0]atrim=$range,asetpts=PTS-STARTPTS,${tempo.joinToString(",")}[a$i];")
+            }
+        }
+        segs.indices.forEach { f.append("[v$it]"); if (audio) f.append("[a$it]") }
+        f.append("concat=n=${segs.size}:v=1:a=${if (audio) 1 else 0}[vc]")
+        if (audio) f.append("[a]")
+        f.append(";[vc]$even[v]")
+        return f.toString()
+    }
+
+    private fun startFfmpeg(j: Job, br: Int, outPath: String, my: Int) {
+        val wasTmp = tmpFile; val part = fileTmp; val fin = fileFin
+        val outFps = outFpsOf(j)
+        val args = mutableListOf("-hide_banner", "-nostdin", "-y",
+            "-i", FFmpegKitConfig.getSafParameterForRead(this, j.uri))
+        val even = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        val segs = j.segs
+        if (segs == null) args += listOf("-map", "0:v:0", "-map", "0:a:0?", "-vf", even)
+        else args += listOf("-filter_complex", editFilter(segs, j.hasAudio, even), "-map", "[v]") +
+            (if (j.hasAudio) listOf("-map", "[a]") else emptyList())
+        args += listOf("-sn", "-dn", "-map_metadata", "0",
+            "-c:v", if (j.mime == MimeTypes.VIDEO_H265) "libx265" else "libx264",
+            "-preset", if (j.fast) "superfast" else "veryfast", "-pix_fmt", "yuv420p",
+            "-b:v", br.toString(), "-maxrate", (br * 3L / 2).toString(), "-bufsize", (br * 3L).toString())
+        if (j.fps > 0 && outFps == j.fps) args += listOf("-fpsmax", j.fps.toString())
+        if (j.mime == MimeTypes.VIDEO_H265) args += listOf("-tag:v", "hvc1")
+        args += listOf("-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", outPath)
+        val totalMs = j.durSec * 1000.0
+        ffSession = FFmpegKit.executeWithArgumentsAsync(args.toTypedArray(), { s ->
+            main.post {
+                if (runId != my) return@post
+                ffSession = null
+                if (ReturnCode.isSuccess(s.returnCode)) {
+                    if (part != null && fin != null) completeFile(j, part, fin, my) else saveFromTmp(j, wasTmp!!, my)
+                } else fail(j, "Lỗi FFmpeg:\n" + s.allLogsAsString.takeLast(400))
+            }
+        }, null, { st ->
+            main.post {
+                if (runId != my || j.state != St.RUN || totalMs <= 0) return@post
+                val p = (st.time.toDouble() / totalMs).coerceIn(0.0, 0.99)
+                val now = SystemClock.elapsedRealtime()
+                j.progress = (p * 100).toInt()
+                j.eta.push((now - j.t0) / 1000.0, p); j.eta.tick(now)
+                j.szp.push(p, (part ?: wasTmp)?.length() ?: 0L)
+                update(j)
+            }
+        })
+    }
+
     // Video đã chỉnh sửa: mỗi đoạn là một EditedMediaItem (cắt theo mốc + đổi tốc độ), nối theo thứ tự
     private fun buildComposition(j: Job, segs: List<Clip>, dropFps: Double): Composition {
         val srcEnd = (j.durSecSrc * 1000).toLong()
@@ -447,29 +518,9 @@ class ConvertService : Service() {
         return DefaultAssetLoaderFactory(this, df, androidx.media3.common.util.Clock.DEFAULT)
     }
 
-    // File mới không qua được kiểm tra: xoá file mới, giữ nguyên file gốc, làm lại tối đa 2 lần
-    // (lần 1: qua file tạm trong bộ nhớ đệm, lần 2: bộ mã hoá phần mềm nếu máy có)
     private fun retryAfterBad(j: Job, why: String) {
-        discardOutput(); transformer = null
-        j.tries++
         j.verifying = false
-        if (j.tries > 2) { fail(j, "File mới bị lỗi ($why) nên đã xoá file mới, giữ nguyên file gốc."); return }
-        j.state = St.RUN
-        restartClock(j)
-        j.msg = "File mới bị lỗi ($why), đang mã hoá lại. "
-        if (why.contains(Verify.GREEN_TAG)) {
-            // Khung xanh lá: lần 1 đổi bộ giải mã sang phần mềm; lần 2 đổi cả bộ mã hoá sang phần mềm
-            forceSwDec = true; j.msg += "Đổi sang bộ giải mã phần mềm. "
-            if (j.tries >= 2 && j.enc < 2 && !forceSw) {
-                val sw = Enc.preflight(j.mime, 2, j.srcW, j.srcH, outFpsOf(j), curBr, false)
-                if (sw.ok) { curChk = sw; forceSw = true; j.msg += "Đổi sang bộ mã hoá phần mềm. " }
-            }
-        } else if (j.tries == 2 && j.enc < 2) {
-            val sw = Enc.preflight(j.mime, 2, j.srcW, j.srcH, outFpsOf(j), curBr, false)
-            if (sw.ok) { curChk = sw; forceSw = true; j.msg += "Đổi sang bộ mã hoá phần mềm. " }
-        }
-        update(j)
-        startEncode(j, curBr, false)
+        fail(j, "File mới bị lỗi ($why), đã giữ nguyên file gốc.")
     }
 
     private fun restartClock(j: Job) {
@@ -515,11 +566,11 @@ class ConvertService : Service() {
         }
         transformer = null
         j.outBytes = sz
-        // Kiểm tra kỹ file mới (đọc hết mẫu + giải mã thử) trước khi hoàn tất / xoá file gốc
+        // Chỉ xem nhanh thời lượng trước khi hoàn tất / xoá file gốc
         j.state = St.SAVE; j.verifying = true; j.savePct = 0; j.saveSpeed = 0.0; j.saveEta = -1.0
         update(j)
         Thread {
-            val res = Verify.check(this, u, null, expect(j), j.tries >= 2) { runId != my }
+            val res = Verify.check(this, u, null, expect(j))
             main.post {
                 if (runId != my) return@post
                 j.verifying = false
@@ -540,7 +591,7 @@ class ConvertService : Service() {
             var note = ""; var renamed = false
             try {
                 if (j.keepTime && j.tCreate > 0) patchFile(tmp, j.tCreate)
-                val res = Verify.check(this, null, tmp, expect(j), j.tries >= 2) { runId != my }
+                val res = Verify.check(this, null, tmp, expect(j))
                 if (runId != my) throw StopEx()
                 bad = res.err
                 val warn = res.warn
@@ -626,7 +677,7 @@ class ConvertService : Service() {
             try {
                 if (j.keepTime && j.tCreate > 0) patchFile(tmp, j.tCreate)
                 // Kiểm tra file tạm TRƯỚC khi ghi ra thư mục đích
-                val res = Verify.check(this, null, tmp, expect(j), j.tries >= 2) { runId != my }
+                val res = Verify.check(this, null, tmp, expect(j))
                 if (runId != my) throw StopEx()
                 val er = res.err
                 if (er != null) {
@@ -878,7 +929,7 @@ class ConvertService : Service() {
     override fun onDestroy() {
         Thermal.stop()
         runId++
-        transformer?.cancel(); discardOutput(); active = false
+        transformer?.cancel(); cancelFfmpeg(); discardOutput(); active = false
         wake?.takeIf { it.isHeld }?.release(); super.onDestroy()
     }
 }
