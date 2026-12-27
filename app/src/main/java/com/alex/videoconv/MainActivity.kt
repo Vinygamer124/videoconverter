@@ -111,7 +111,7 @@ class MaxScroll(ctx: Context, private val maxH: Int) : ScrollView(ctx) {
 class MainActivity : ComponentActivity() {
     private val codecs = listOf("H.264" to MimeTypes.VIDEO_H264, "H.265" to MimeTypes.VIDEO_H265, "AV1" to MimeTypes.VIDEO_AV1)
     private val speeds = listOf("Chuẩn", "Nhanh")
-    private val encs = listOf("Phần mềm", "Phần mềm", "Phần mềm", "libaom", "SVT-AV1")
+    private val encs = listOf("Phần mềm", "Phần cứng", "Phần mềm", "libaom", "SVT-AV1")
 
     private val night by lazy { (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES }
     private val cBg by lazy { if (night) 0xFF0B0D11.toInt() else 0xFFF3F4F8.toInt() }
@@ -130,7 +130,7 @@ class MainActivity : ComponentActivity() {
     private var codecIdx = 1
     private var speedIdx = 0
     private var levelIdx = 1
-    private var encIdx = 0
+    private var encIdx = 1
     private var capMbps = 0.0
     private var targetMb = 0.0
     private var autoMbps = true     // mỗi video tự đo và chọn Mbps riêng
@@ -276,7 +276,7 @@ class MainActivity : ComponentActivity() {
         if (!ConvertService.active)
             cacheDir.listFiles()?.filter { it.name.startsWith("out_") }?.forEach { it.delete() }
         codecIdx = prefs.getInt("codec", 1); speedIdx = prefs.getInt("speed", 0); levelIdx = prefs.getInt("level", 1)
-        encIdx = prefs.getInt("enc", 0); capMbps = prefs.getFloat("cap", 0f).toDouble(); targetMb = prefs.getFloat("tmb", 0f).toDouble()
+        encIdx = prefs.getInt("enc", 1); capMbps = prefs.getFloat("cap", 0f).toDouble(); targetMb = prefs.getFloat("tmb", 0f).toDouble()
         delOrig = prefs.getBoolean("del", false); keepTime = prefs.getBoolean("keep", true)
         outDir = prefs.getString("outDir", null)?.let { Uri.parse(it) }
         autoMbps = prefs.getBoolean("auto", true); sameDir = prefs.getBoolean("same", outDir == null)
@@ -414,6 +414,7 @@ class MainActivity : ComponentActivity() {
             if (names.isEmpty()) { t.text = "$label: ✗ không hỗ trợ $cn"; t.setTextColor(cEr) }
             else { t.text = "$label: ✓ ${names.first()}" + (if (names.size > 1) " (+${names.size - 1})" else ""); t.setTextColor(cOk) }
         }
+        line(hwTv, "Phần cứng", info.hw)
         line(swTv, "Phần mềm", info.sw)
         aomTv?.let {
             if (codecs[codecIdx].second != MimeTypes.VIDEO_AV1) { it.text = "libaom: chỉ dùng cho AV1"; it.setTextColor(cMu) }
@@ -581,7 +582,7 @@ class MainActivity : ComponentActivity() {
         body.addView(tv("Chuẩn: ưu tiên chất lượng · Nhanh: bitrate cố định, mã hoá nhanh hơn, dung lượng có thể nhỉnh hơn.", 12f, cMu).apply { setLineSpacing(0f, 1.2f) }, lp(top = 6))
 
         body.addView(section("Bộ mã hoá"), lp(top = 18))
-        body.addView(seg(listOf("Phần mềm", "libaom", "SVT-AV1"), if (encIdx < 3) 0 else encIdx - 2) { encIdx = if (it == 0) 0 else it + 2; prefs.edit().putInt("enc", encIdx).apply() }, lp(top = 8))
+        body.addView(seg(listOf("Phần cứng", "Phần mềm", "libaom", "SVT-AV1"), when { encIdx == 1 -> 0; encIdx < 3 -> 1; else -> encIdx - 1 }) { encIdx = when (it) { 0 -> 1; 1 -> 0; else -> it + 1 }; prefs.edit().putInt("enc", encIdx).apply() }, lp(top = 8))
         hwTv = tv("", 12.5f, cMu); swTv = tv("", 12.5f, cMu); aomTv = tv("", 12.5f, cMu); svtTv = tv("", 12.5f, cMu)
         body.addView(hwTv, lp(top = 8)); body.addView(swTv, lp(top = 2)); body.addView(aomTv, lp(top = 2)); body.addView(svtTv, lp(top = 2))
 

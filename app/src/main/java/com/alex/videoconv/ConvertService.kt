@@ -51,7 +51,7 @@ class Job(
     var keepTime = true
     var sameDir = false         // lưu cùng thư mục với video gốc (cần quyền toàn bộ file)
     var autoMbps = true         // mỗi video tự đo và chọn Mbps riêng
-    var hasAudio = false; var tries = 0; var brMbps = 0.0
+    var hasAudio = false; var noHw = ""; var tries = 0; var brMbps = 0.0
     var segs: List<Clip>? = null   // chỉnh sửa (tách / xoá / tốc độ); null = giữ nguyên video
     @Volatile var verifying = false
     var tCreate = 0L; var tMod = 0L
@@ -60,7 +60,7 @@ class Job(
     val szp = SizePred()
     @Volatile var thumb: Bitmap? = null
     fun reset() {
-        state = St.WAIT; progress = 0; msg = ""; tries = 0; verifying = false
+        state = St.WAIT; progress = 0; msg = ""; noHw = ""; tries = 0; verifying = false
         savePct = 0; saveEta = -1.0; saveSpeed = 0.0
         eta.reset(SystemClock.elapsedRealtime()); szp.reset(estBytes)
     }
@@ -248,9 +248,11 @@ class ConvertService : Service() {
         if (j.thumb == null) j.thumb = Planner.thumb(this, j.uri)
         val info = Enc.list(j.mime)
         val cn = codecLabel(j.mime)
-        // Tất cả đều xử lý bằng phần mềm
-        if (j.enc < 3) j.enc = if (j.mime == MimeTypes.VIDEO_AV1) (if (SvtNative.available()) 4 else 3) else 0
-        forceSwDec = true
+        // enc = 1: phần cứng (giải mã + mã hoá bằng MediaCodec); lỗi thì tự chuyển sang phần mềm
+        if (j.noHw.isNotEmpty()) j.msg = "Phần cứng không xử lý được (${j.noHw}), đã chuyển sang phần mềm. "
+        val hw = j.enc == 1 && j.noHw.isEmpty()
+        if (!hw && j.enc < 3) j.enc = if (j.mime == MimeTypes.VIDEO_AV1) (if (SvtNative.available()) 4 else 3) else 0
+        forceSwDec = !hw
         if (j.enc >= 3) {
             val lib = if (j.enc == 4) "SVT-AV1" else "libaom"
             if (j.mime != MimeTypes.VIDEO_AV1) { fail(j, "$lib chỉ mã hoá AV1. Hãy chọn codec AV1 hoặc đổi bộ mã hoá."); return }
@@ -268,8 +270,9 @@ class ConvertService : Service() {
         if (j.fps > 0 && plan.fps > 0 && j.fps >= plan.fps - 0.5) j.msg += "Giữ FPS gốc (${fmtFps(plan.fps)}) vì mức đặt không thấp hơn. "
         val effFps = if (j.fps > 0 && (plan.fps <= 0 || j.fps < plan.fps - 0.5)) j.fps else plan.fps
         // Kiểm tra encoder trước khi chạy để tránh crash / lỗi khó hiểu (nhất là AV1)
-        val chk = Enc.Check(true, "", plan.bitrate, if (j.enc == 4) "svt-av1" else if (j.enc == 3) "libaom" else "ffmpeg")
-        if (!chk.ok) { fail(j, chk.msg); return }
+        val chk = if (hw) Enc.preflight(j.mime, 1, plan.w, plan.h, effFps, plan.bitrate, j.fast)
+            else Enc.Check(true, "", plan.bitrate, if (j.enc == 4) "svt-av1" else if (j.enc == 3) "libaom" else "ffmpeg")
+        if (!chk.ok) { if (hw) fallbackSw(j, chk.msg) else fail(j, chk.msg); return }
         curChk = chk
         j.brMbps = chk.bitrate / 1e6
         update(j)
@@ -286,7 +289,7 @@ class ConvertService : Service() {
         var outPath = ""
         direct = false; fileTmp = null; fileFin = null
         // H.264 / H.265 (kể cả video đã cắt / đổi tốc độ): FFmpeg. AV1: giải mã phần mềm + libaom / SVT-AV1
-        val useFf = j.mime != MimeTypes.VIDEO_AV1
+        val useFf = j.enc != 1 && j.mime != MimeTypes.VIDEO_AV1
         if (tryDirect && Storage.hasAll(this)) {
             // Có quyền toàn bộ file: ghi thẳng vào thư mục đích bằng đường dẫn thật (không qua bộ nhớ đệm)
             try {
@@ -380,7 +383,8 @@ class ConvertService : Service() {
                         restartClock(j)
                         j.msg = "Máy không cho ghi trực tiếp, đã chuyển sang file tạm. "
                         startEncode(j, br, false)
-                    } else fail(j, "Lỗi: ${e.errorCodeName}" + (if (detail.isNotEmpty()) "\n$detail" else ""))
+                    } else if (j.enc == 1) fallbackSw(j, e.errorCodeName)
+                    else fail(j, "Lỗi: ${e.errorCodeName}" + (if (detail.isNotEmpty()) "\n$detail" else ""))
                 }
             }).build()
         transformer = t
@@ -396,7 +400,8 @@ class ConvertService : Service() {
             else t.start(buildComposition(j, segs, dropFps), outPath)
         } catch (e: Throwable) {
             CrashGuard.clear(this)
-            fail(j, "Không khởi động được bộ mã hoá ${codecLabel(j.mime)}: ${e.message ?: e.javaClass.simpleName}")
+            val why = e.message ?: e.javaClass.simpleName
+            if (j.enc == 1) fallbackSw(j, why) else fail(j, "Không khởi động được bộ mã hoá ${codecLabel(j.mime)}: $why")
             return
         }
         poll(t, j, my)
@@ -505,7 +510,7 @@ class ConvertService : Service() {
 
     private fun outFpsOf(j: Job): Double = if (j.fps > 0 && (j.srcFps <= 0 || j.fps < j.srcFps - 0.5)) j.fps else j.srcFps
 
-    private fun expect(j: Job) = Verify.Expect((j.durSec * 1000).toLong(), j.srcW, j.srcH, j.mime, j.hasAudio, if (j.segs != null) 0.0 else outFpsOf(j), if (j.segs == null) j.uri else null)
+    private fun expect(j: Job) = Verify.Expect((j.durSec * 1000).toLong(), j.srcW, j.srcH, j.mime, j.hasAudio, if (j.segs != null) 0.0 else outFpsOf(j), if (j.segs == null) j.uri else null, j.enc == 1)
 
     // Asset loader chỉ dùng decoder phần mềm (c2.android.*/OMX.google.*); không có thì dùng mặc định
     private fun softDecoderLoader(): AssetLoader.Factory {
@@ -520,7 +525,15 @@ class ConvertService : Service() {
 
     private fun retryAfterBad(j: Job, why: String) {
         j.verifying = false
-        fail(j, "File mới bị lỗi ($why), đã giữ nguyên file gốc.")
+        if (j.enc == 1) fallbackSw(j, why)
+        else fail(j, "File mới bị lỗi ($why), đã giữ nguyên file gốc.")
+    }
+
+    // Bỏ file hỏng rồi xếp job chạy lại bằng phần mềm (file gốc chưa bị đụng tới)
+    private fun fallbackSw(j: Job, why: String) {
+        discardOutput(); transformer = null
+        j.noHw = why.take(120); j.state = St.WAIT; current = null
+        next()
     }
 
     private fun restartClock(j: Job) {
