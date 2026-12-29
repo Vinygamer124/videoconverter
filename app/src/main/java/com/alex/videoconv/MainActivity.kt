@@ -181,6 +181,8 @@ class MainActivity : ComponentActivity() {
     private val perm = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
     // Trình chỉnh sửa (tách / xoá / tốc độ). editJob != null: đang sửa lại video đã có trong hàng đợi
     private var editJob: Job? = null
+    private var audioTab: AudioTab? = null
+    private val pickAudio = registerForActivityResult(PickVideos()) { uris -> audioTab?.add(uris) }
     private val pickEdit = registerForActivityResult(ActivityResultContracts.OpenDocument()) { u ->
         if (u != null) {
             try { contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
@@ -317,16 +319,34 @@ class MainActivity : ComponentActivity() {
         }, LinearLayout.LayoutParams(dp(48), dp(48)))
         col.addView(appBar)
 
+        // Tab: Video | Nén âm thanh
+        val videoBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val audio = AudioTab(this, cSf, cSv, cTx, cMu, cAc, cOk, cEr) { pickAudio.launch(arrayOf("audio/*", "video/*")) }
+        audioTab = audio
+        val videoTools = (1 until appBar.childCount).map { appBar.getChildAt(it) }
+        fun showTab(i: Int) {
+            videoBox.visibility = if (i == 0) View.VISIBLE else View.GONE
+            audio.view.visibility = if (i == 1) View.VISIBLE else View.GONE
+            videoTools.forEach { it.visibility = if (i == 0) View.VISIBLE else View.INVISIBLE }
+            prefs.edit().putInt("tab", i).apply()
+        }
+        val tab = prefs.getInt("tab", 0)
+        col.addView(seg(listOf("Video", "Nén âm thanh"), tab) { showTab(it) },
+            lp(top = 4).apply { marginStart = dp(16); marginEnd = dp(16) })
+        col.addView(videoBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        col.addView(audio.view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        showTab(tab)
+
         // Dải tóm tắt cài đặt (bấm để mở bảng cài đặt)
         chip = tv("", 13f, cTx, true).apply {
             background = rip(cSv, 18); setPadding(dp(16), dp(11), dp(16), dp(11)); maxLines = 2
             setOnClickListener { it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); openSettings() }
         }
-        col.addView(chip, lp(top = 6).apply { marginStart = dp(16); marginEnd = dp(16) })
+        videoBox.addView(chip, lp(top = 8).apply { marginStart = dp(16); marginEnd = dp(16) })
 
         val content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(12)) }
         val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false; addView(content) }
-        col.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        videoBox.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         // Thẻ tiến trình đang chạy
         sumCard = LinearLayout(this).apply {
@@ -377,7 +397,7 @@ class MainActivity : ComponentActivity() {
         }
         bottom.addView(btnAdd, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         bottom.addView(btnMain, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.25f).apply { marginStart = dp(10) })
-        col.addView(bottom)
+        videoBox.addView(bottom)
 
         setContentView(root)
         try {
@@ -675,7 +695,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    override fun onResume() { super.onResume(); ConvertService.onChange = { runOnUiThread { render() } }; render(); checkBattery() }
+    override fun onResume() { super.onResume(); ConvertService.onChange = { runOnUiThread { render() } }; AudioService.onChange = { runOnUiThread { audioTab?.render() } }; render(); audioTab?.render(); checkBattery() }
 
     // ---------- Bắt buộc tắt tối ưu pin để app không bị hệ thống kill khi đang chuyển đổi ----------
     private fun ignoringBattery(): Boolean =
@@ -737,7 +757,7 @@ class MainActivity : ComponentActivity() {
         val v = all.filter { it.srcFps > 0 }.map { fmtFps(it.srcFps) }.distinct()
         return if (v.isEmpty()) "Đang đọc FPS của video…" else "FPS hiện tại: ${v.joinToString(" · ")}" + (if (all.size > 1) "  (${all.size} video)" else "")
     }
-    override fun onPause() { super.onPause(); ConvertService.onChange = null }
+    override fun onPause() { super.onPause(); ConvertService.onChange = null; AudioService.onChange = null }
 
     // ---------- Thẻ video trong hàng đợi (cập nhật tại chỗ, không dựng lại) ----------
     private inner class Card(val j: Job) {
