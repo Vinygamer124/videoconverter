@@ -10,12 +10,13 @@ object Verify {
     class Expect(val durMs: Long, val w: Int, val h: Int, val mime: String, val hasAudio: Boolean, val fps: Double, val src: Uri? = null, val hw: Boolean = false)
     class Result(val err: String?, val warn: String?)
 
-    // Một số encoder phần cứng xuất khung xanh lá đặc: lấy 3 khung để dò, so với video gốc (nếu có)
+    // Một số encoder phần cứng xuất khung xanh lá đặc: lấy 24 khung rải đều để dò (chớp xanh ngắt quãng dễ lọt nếu chỉ lấy vài khung), so với video gốc (nếu có)
     private fun greenFrames(ctx: Context, out: MediaMetadataRetriever, durMs: Long, src: Uri?): Boolean {
         val s = MediaMetadataRetriever()
         return try {
             if (src != null) s.setDataSource(ctx, src)
-            listOf(0.1, 0.5, 0.9).any { p ->
+            (0 until 24).any { i ->
+                val p = (i + 0.5) / 24
                 val us = (durMs * p * 1000).toLong()
                 isGreen(out, us) && (src == null || !isGreen(s, us))
             }
@@ -24,7 +25,7 @@ object Verify {
     }
 
     private fun isGreen(r: MediaMetadataRetriever, us: Long): Boolean {
-        val b = r.getFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: return false
+        val b = r.getScaledFrameAtTime(us, MediaMetadataRetriever.OPTION_CLOSEST, 160, 160) ?: return false
         var green = 0
         for (x in 0 until 8) for (y in 0 until 8) {
             val c = b.getPixel((2 * x + 1) * b.width / 16, (2 * y + 1) * b.height / 16)

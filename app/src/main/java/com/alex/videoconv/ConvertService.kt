@@ -252,7 +252,9 @@ class ConvertService : Service() {
         if (j.noHw.isNotEmpty()) j.msg = "Phần cứng không xử lý được (${j.noHw}), đã chuyển sang phần mềm. "
         val hw = j.enc == 1 && j.noHw.isEmpty()
         if (!hw && j.enc < 3) j.enc = if (j.mime == MimeTypes.VIDEO_AV1) (if (SvtNative.available()) 4 else 3) else 0
-        forceSwDec = !hw
+        // Chế độ phần cứng cũng giải mã bằng phần mềm: tránh đường decoder phần cứng -> GPU -> encoder gây xanh lá / đứng hình
+        // trên một số máy Samsung. Chỉ phần MÃ HOÁ chạy bằng phần cứng.
+        forceSwDec = true
         if (j.enc >= 3) {
             val lib = if (j.enc == 4) "SVT-AV1" else "libaom"
             if (j.mime != MimeTypes.VIDEO_AV1) { fail(j, "$lib chỉ mã hoá AV1. Hãy chọn codec AV1 hoặc đổi bộ mã hoá."); return }
@@ -337,6 +339,8 @@ class ConvertService : Service() {
         val vb = VideoEncoderSettings.Builder().setBitrate(br)
             .setBitrateMode(chk?.bitrateMode ?: if (j.fast) MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
                             else MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+        // Keyframe mỗi 1 giây: nếu có khung lỗi thì không kéo dài, và tua mượt hơn
+        if (j.enc == 1) vb.setiFrameIntervalSeconds(1f)
         // AV1: không ép operating-rate/priority vì một số encoder AV1 xử lý sai và làm app dừng đột ngột
         // Mặc định TẮT: operating-rate tối đa + priority 1 làm encoder phần cứng của một số máy (Samsung/Exynos) xuất khung xanh lá đặc
         // khi quay màn hình (VFR). Đặt USE_PERF_PARAMS = true nếu muốn thử lại để encode nhanh hơn.
@@ -396,7 +400,9 @@ class ConvertService : Service() {
         val segs = j.segs
         try {
             CrashGuard.mark(this, j.mime)      // nếu app chết ngay trong encoder, lần sau sẽ báo đúng nguyên nhân
-            if (segs == null) t.start(edited, outPath)
+            if (segs == null) t.start(
+                Composition.Builder(EditedMediaItemSequence.Builder(edited).build())
+                    .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL).build(), outPath)
             else t.start(buildComposition(j, segs, dropFps), outPath)
         } catch (e: Throwable) {
             CrashGuard.clear(this)
@@ -487,7 +493,7 @@ class ConvertService : Service() {
             EditedMediaItem.Builder(mi).setEffects(Effects(audio, video)).build()
         }
         val seq = EditedMediaItemSequence.Builder(items[0]).apply { for (k in 1 until items.size) addItem(items[k]) }.build()
-        return Composition.Builder(seq).build()
+        return Composition.Builder(seq).setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL).build()
     }
 
     // Gom message của cả chuỗi cause để hiện ra chuỗi lỗi gốc (vd. "libaom: aom_codec_encode: ...")
