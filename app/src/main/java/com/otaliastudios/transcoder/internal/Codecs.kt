@@ -96,8 +96,27 @@ internal class Codecs(
 
             // Could consider MediaCodecList(MediaCodecList.REGULAR_CODECS).findEncoderForFormat(format)
             // But it's trickier, for example, format should not include frame rate on API 21 and maybe other quirks.
-            val codec = MediaCodec.createEncoderByType(format.getString(MediaFormat.KEY_MIME)!!)
-            codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val mime = format.getString(MediaFormat.KEY_MIME)!!
+            var codec = MediaCodec.createEncoderByType(mime)
+            // Video Converter: xin encoder chạy nhanh hơn thời gian thực; máy từ chối thì cấu hình lại như cũ
+            val hasPerf = android.os.Build.VERSION.SDK_INT >= 23
+            if (hasPerf) {
+                format.setInteger(MediaFormat.KEY_PRIORITY, 1)
+                format.setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+            }
+            try {
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                android.util.Log.i("VideoConv", "encoder ${codec.name}: operating-rate=120")
+            } catch (e: Exception) {
+                android.util.Log.w("VideoConv", "encoder không nhận operating-rate", e)
+                codec.release()
+                codec = MediaCodec.createEncoderByType(mime)
+                if (hasPerf) {
+                    format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                    format.setInteger(MediaFormat.KEY_OPERATING_RATE, format.getInteger(MediaFormat.KEY_FRAME_RATE))
+                }
+                codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            }
             log.i("Selected encoder ${codec.name}")
             val surface = codec.createInputSurface()
 

@@ -52,6 +52,11 @@ internal class Decoder(
         log.i("initialize()")
         val surface = next.handleSourceFormat(format)
         surfaceRendering = surface != null
+        // Video Converter: không đặt thì nhiều chip chạy codec ở nhịp thời gian thực (~1x)
+        if (surfaceRendering && android.os.Build.VERSION.SDK_INT >= 23) {
+            format.setInteger(android.media.MediaFormat.KEY_PRIORITY, 1)
+            format.setInteger(android.media.MediaFormat.KEY_OPERATING_RATE, 120)
+        }
         decoder.codec.configure(format, surface, null, 0)
         decoder.codec.start()
     }

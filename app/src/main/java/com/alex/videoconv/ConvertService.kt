@@ -475,7 +475,8 @@ class ConvertService : Service() {
                         if (runId != my) return
                         hw2Task = null
                         CrashGuard.clear(this@ConvertService)
-                        VLog.add(j.logFile, "Transcoder xong, mã $successCode")
+                        val took = (SystemClock.elapsedRealtime() - j.t0) / 1000.0
+                        VLog.add(j.logFile, "Transcoder xong, mã $successCode · ${"%.1f".format(took)}s cho ${"%.1f".format(j.durSec)}s video = ${"%.2f".format(j.durSec / took)}x")
                         if (wasDirect) completeDirect(j, my)
                         else if (part != null && fin != null) completeFile(j, part, fin, my)
                         else saveFromTmp(j, tmp!!, my)
