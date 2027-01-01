@@ -55,11 +55,13 @@ class Job(
     var segs: List<Clip>? = null   // chỉnh sửa (tách / xoá / tốc độ); null = giữ nguyên video
     @Volatile var verifying = false
     var tCreate = 0L; var tMod = 0L
+    var logFile: File? = null
     var savePct = 0; var saveEta = -1.0; var saveSpeed = 0.0
     val eta = Eta()
     val szp = SizePred()
     @Volatile var thumb: Bitmap? = null
     fun reset() {
+        logFile = null
         state = St.WAIT; progress = 0; msg = ""; noHw = ""; tries = 0; verifying = false
         savePct = 0; saveEta = -1.0; saveSpeed = 0.0
         eta.reset(SystemClock.elapsedRealtime()); szp.reset(estBytes)
@@ -243,6 +245,11 @@ class ConvertService : Service() {
         j.tries = 0; j.verifying = false; forceSw = false; forceSwDec = false
         j.eta.reset(now)
         if (!session.contains(j)) session.add(j)
+        if (j.logFile == null) {
+            val lf = VLog.create(this, j.name); j.logFile = lf
+            Thread { VLog.probe(applicationContext, lf, "gốc", j.uri, null) }.start()
+        }
+        VLog.add(j.logFile, "Bắt đầu: codec=${j.mime} enc=${j.enc} nhanh=${j.fast} mức=${j.level} fps giới hạn=${j.fps} cap=${j.capMbps} đích MB=${j.targetMb} lý do bỏ phần cứng='${j.noHw}'")
         update(j)
         readOrigTimes(j)
         if (j.thumb == null) j.thumb = Planner.thumb(this, j.uri)
@@ -276,6 +283,7 @@ class ConvertService : Service() {
             else Enc.Check(true, "", plan.bitrate, if (j.enc == 4) "svt-av1" else if (j.enc == 3) "libaom" else "ffmpeg")
         if (!chk.ok) { if (hw) fallbackSw(j, chk.msg) else fail(j, chk.msg); return }
         curChk = chk
+        VLog.add(j.logFile, "Kế hoạch: ${plan.w}x${plan.h} fps=${plan.fps} thời lượng=${plan.durSec}s bitrate gốc=${plan.srcVideoBps.toLong()} -> bitrate đích=${chk.bitrate} encoder=${chk.name} mode=${chk.bitrateMode} heat=${Thermal.label()}")
         j.brMbps = chk.bitrate / 1e6
         update(j)
         startEncode(j, chk.bitrate, true)
@@ -333,6 +341,7 @@ class ConvertService : Service() {
             tmpFile = tmp; outPath = tmp.absolutePath
         }
 
+        VLog.add(j.logFile, "Đường xử lý: ${if (useFf) "FFmpeg (phần mềm)" else "Media3 Transformer"} · bitrate=$br ghi trực tiếp=${direct || fileTmp != null} giải mã phần mềm=$forceSwDec")
         if (useFf) { startFfmpeg(j, br, outPath, my); return }
 
         val chk = curChk
@@ -371,6 +380,7 @@ class ConvertService : Service() {
                 override fun onCompleted(c: Composition, r: ExportResult) {
                     if (runId != my) return
                     CrashGuard.clear(this@ConvertService)
+                    VLog.add(j.logFile, "Transformer xong: encoder=${r.videoEncoderName} số khung=${r.videoFrameCount} bitrate TB=${r.averageVideoBitrate}")
                     if (wasDirect) completeDirect(j, my)
                     else if (fileTmpUsed != null && fileFinUsed != null) completeFile(j, fileTmpUsed, fileFinUsed, my)
                     else saveFromTmp(j, tmpUsed!!, my)
@@ -378,6 +388,7 @@ class ConvertService : Service() {
                 override fun onError(c: Composition, r: ExportResult, e: ExportException) {
                     if (runId != my) return
                     transformer = null
+                    VLog.add(j.logFile, "Transformer LỖI ${e.errorCodeName}\n" + android.util.Log.getStackTraceString(e))
                     // Không dùng ERROR_CODE_UNSPECIFIED (1000): lỗi libaom/SVT-AV1 cũng mang mã này, thử lại bằng file tạm là vô nghĩa
                     val ioLike = e.errorCode in IO_LIKE_CODES
                     android.util.Log.e("VideoConv", "Export lỗi ${e.errorCodeName}", e)
@@ -407,6 +418,7 @@ class ConvertService : Service() {
         } catch (e: Throwable) {
             CrashGuard.clear(this)
             val why = e.message ?: e.javaClass.simpleName
+            VLog.add(j.logFile, "Không khởi động được Transformer\n" + android.util.Log.getStackTraceString(e))
             if (j.enc == 1) fallbackSw(j, why) else fail(j, "Không khởi động được bộ mã hoá ${codecLabel(j.mime)}: $why")
             return
         }
@@ -453,10 +465,12 @@ class ConvertService : Service() {
         if (j.mime == MimeTypes.VIDEO_H265) args += listOf("-tag:v", "hvc1")
         args += listOf("-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", outPath)
         val totalMs = j.durSec * 1000.0
+        VLog.add(j.logFile, "FFmpeg args: " + args.joinToString(" "))
         ffSession = FFmpegKit.executeWithArgumentsAsync(args.toTypedArray(), { s ->
             main.post {
                 if (runId != my) return@post
                 ffSession = null
+                VLog.add(j.logFile, "FFmpeg kết thúc, mã ${s.getReturnCode()}\n" + s.getAllLogsAsString().takeLast(60_000))
                 if (ReturnCode.isSuccess(s.getReturnCode())) {
                     if (part != null && fin != null) completeFile(j, part, fin, my) else saveFromTmp(j, wasTmp!!, my)
                 } else fail(j, "Lỗi FFmpeg:\n" + s.getAllLogsAsString().takeLast(400))
@@ -516,7 +530,7 @@ class ConvertService : Service() {
 
     private fun outFpsOf(j: Job): Double = if (j.fps > 0 && (j.srcFps <= 0 || j.fps < j.srcFps - 0.5)) j.fps else j.srcFps
 
-    private fun expect(j: Job) = Verify.Expect((j.durSec * 1000).toLong(), j.srcW, j.srcH, j.mime, j.hasAudio, if (j.segs != null) 0.0 else outFpsOf(j), if (j.segs == null) j.uri else null, j.enc == 1)
+    private fun expect(j: Job) = Verify.Expect((j.durSec * 1000).toLong(), j.srcW, j.srcH, j.mime, j.hasAudio, if (j.segs != null) 0.0 else outFpsOf(j), if (j.segs == null) j.uri else null, j.enc == 1, j.logFile)
 
     // Asset loader chỉ dùng decoder phần mềm (c2.android.*/OMX.google.*); không có thì dùng mặc định
     private fun softDecoderLoader(): AssetLoader.Factory {
@@ -537,6 +551,8 @@ class ConvertService : Service() {
 
     // Bỏ file hỏng rồi xếp job chạy lại bằng phần mềm (file gốc chưa bị đụng tới)
     private fun fallbackSw(j: Job, why: String) {
+        VLog.add(j.logFile, "CHUYỂN SANG PHẦN MỀM: $why")
+        VLog.logcat(j.logFile)
         discardOutput(); transformer = null
         j.noHw = why.take(120); j.state = St.WAIT; current = null
         next()
@@ -550,6 +566,8 @@ class ConvertService : Service() {
 
     private fun fail(j: Job, m: String) {
         j.state = St.ERR; j.msg = m
+        VLog.add(j.logFile, "THẤT BẠI: $m")
+        VLog.logcat(j.logFile)
         discardOutput(); transformer = null
         update(j); current = null; next()
     }
@@ -681,6 +699,8 @@ class ConvertService : Service() {
                 else {
                     transformer = null
                     j.msg += note
+                    VLog.add(j.logFile, "Hoàn tất: ${j.outBytes} byte · ${j.msg}")
+                    VLog.logcat(j.logFile)
                     j.state = St.DONE; j.progress = 100
                     update(j); current = null; next()
                 }
@@ -741,6 +761,7 @@ class ConvertService : Service() {
                 u?.let { deleteDoc(it) }
                 j.verifying = false
                 j.state = St.ERR
+                VLog.add(j.logFile, "Lỗi lưu\n" + android.util.Log.getStackTraceString(e))
                 j.msg = if ((e.message ?: "").let { it.contains("ENOSPC") || it.contains("No space", true) })
                     "Hết bộ nhớ khi lưu. Hãy dọn thêm chỗ trống hoặc chọn thư mục ở thẻ nhớ."
                 else "Lỗi lưu: ${e.message}"
@@ -770,6 +791,8 @@ class ConvertService : Service() {
             }
             if (keep) { val c = j.tCreate; val m = j.tMod; main.postDelayed({ setDates(u, c, m) }, 4000) }
         }
+        VLog.add(j.logFile, "Hoàn tất: ${j.outBytes} byte")
+        VLog.logcat(j.logFile)
         j.state = St.DONE; j.progress = 100
         j.msg += "Đã lưu ${nameOfUri(u)}${where(u)}"
         // Tới đây file mới đã qua Verify.check; kiểm tra thêm lần cuối là nó còn nguyên rồi mới được xoá file gốc

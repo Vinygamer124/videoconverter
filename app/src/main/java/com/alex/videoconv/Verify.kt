@@ -7,20 +7,18 @@ import java.io.File
 
 /** Chỉ đọc thời lượng trong header (tức thì, không giải mã) để không xoá nhầm file gốc. */
 object Verify {
-    class Expect(val durMs: Long, val w: Int, val h: Int, val mime: String, val hasAudio: Boolean, val fps: Double, val src: Uri? = null, val hw: Boolean = false)
+    class Expect(val durMs: Long, val w: Int, val h: Int, val mime: String, val hasAudio: Boolean, val fps: Double, val src: Uri? = null, val hw: Boolean = false, val log: File? = null)
     class Result(val err: String?, val warn: String?)
 
-    // Một số encoder phần cứng xuất khung xanh lá đặc: lấy 24 khung rải đều để dò (chớp xanh ngắt quãng dễ lọt nếu chỉ lấy vài khung), so với video gốc (nếu có)
-    private fun greenFrames(ctx: Context, out: MediaMetadataRetriever, durMs: Long, src: Uri?): Boolean {
+    // Một số encoder phần cứng xuất khung xanh lá đặc: lấy 24 khung rải đều để dò, so với video gốc (nếu có). Trả về các mốc (ms) bị xanh.
+    private fun greenFrames(ctx: Context, out: MediaMetadataRetriever, durMs: Long, src: Uri?): List<Long> {
         val s = MediaMetadataRetriever()
         return try {
             if (src != null) s.setDataSource(ctx, src)
-            (0 until 24).any { i ->
-                val p = (i + 0.5) / 24
-                val us = (durMs * p * 1000).toLong()
-                isGreen(out, us) && (src == null || !isGreen(s, us))
+            (0 until 24).map { (durMs * (it + 0.5) / 24).toLong() }.filter { ms ->
+                isGreen(out, ms * 1000) && (src == null || !isGreen(s, ms * 1000))
             }
-        } catch (_: Exception) { false }
+        } catch (_: Exception) { emptyList() }
         finally { try { s.release() } catch (_: Exception) {} }
     }
 
@@ -41,8 +39,11 @@ object Verify {
         return try {
             if (file != null) r.setDataSource(file.absolutePath) else r.setDataSource(ctx, uri!!)
             val d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            VLog.probe(ctx, exp.log, "kết quả", uri, file)
+            val green = if (d > 0 && (exp.hw || exp.log != null)) greenFrames(ctx, r, d, exp.src) else emptyList()
+            VLog.add(exp.log, "Kiểm tra: thời lượng ${d}ms (mong đợi ${exp.durMs}ms), khung xanh tại (ms): $green")
             if (d <= 0) Result("không đọc được thời lượng", null)
-            else if (exp.hw && greenFrames(ctx, r, d, exp.src)) Result("khung hình bị xanh lá", null)
+            else if (exp.hw && green.isNotEmpty()) Result("khung hình bị xanh lá", null)
             else Result(null, if (d < exp.durMs * 0.95 - 500) "file ngắn hơn bản gốc (${d / 1000}s / ${exp.durMs / 1000}s)" else null)
         } catch (e: Exception) {
             Result("không đọc được file (${e.message})", null)

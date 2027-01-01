@@ -482,6 +482,9 @@ class MainActivity : ComponentActivity() {
         val sc = MaxScroll(this, (resources.displayMetrics.heightPixels * 0.70).toInt()).apply { isVerticalScrollBarEnabled = false; addView(body) }
         sheet.addView(sc, lp(top = 4))
 
+        body.addView(tv("Xem log gần đây ›", 14f, cAc, true).apply {
+            setPadding(0, dp(10), 0, dp(6)); setOnClickListener { LogUi.pick(this@MainActivity) }
+        })
         body.addView(section("Codec đầu ra"), lp(top = 14))
         body.addView(seg(codecs.map { it.first }, codecIdx) { codecIdx = it; prefs.edit().putInt("codec", it).apply(); updateEnc(); if (it == 2) av1Notice() }, lp(top = 8))
 
@@ -774,6 +777,10 @@ class MainActivity : ComponentActivity() {
             gravity = Gravity.CENTER; background = ripOval(Color.TRANSPARENT)
             setOnClickListener { ConvertService.jobs.remove(j); render() }
         }
+        val lg = tv("Log", 12f, cAc, true).apply {
+            gravity = Gravity.CENTER; background = ripOval(Color.TRANSPARENT)
+            setOnClickListener { LogUi.show(this@MainActivity, j.logFile) }
+        }
         val ed = tv("✂", 18f, cAc).apply {
             gravity = Gravity.CENTER; background = ripOval(Color.TRANSPARENT)
             setOnClickListener { if (j.state == St.WAIT) { editJob = j; openEditor(j.uri, j.segs) } }
@@ -787,6 +794,7 @@ class MainActivity : ComponentActivity() {
             txt.addView(title); txt.addView(sub, lp(top = 2)); txt.addView(pb, lp(h = dp(5), top = 8))
             root.addView(img, LinearLayout.LayoutParams(dp(56), dp(56)).apply { marginEnd = dp(12) })
             root.addView(txt, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            root.addView(lg, LinearLayout.LayoutParams(dp(40), dp(40)))
             root.addView(ed, LinearLayout.LayoutParams(dp(40), dp(40)))
             root.addView(x, LinearLayout.LayoutParams(dp(40), dp(40)))
         }
@@ -826,6 +834,7 @@ class MainActivity : ComponentActivity() {
             pb.visibility = if (busy) View.VISIBLE else View.GONE
             if (busy) pb.set(pct / 100f, false)
             x.visibility = if (busy) View.GONE else View.VISIBLE
+            lg.visibility = if (j.logFile != null) View.VISIBLE else View.GONE
             ed.visibility = if (j.state == St.WAIT) View.VISIBLE else View.GONE
         }
     }
