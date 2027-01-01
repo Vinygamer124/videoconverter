@@ -55,9 +55,19 @@ internal class Decoder(
         // Video Converter: không đặt thì nhiều chip chạy codec ở nhịp thời gian thực (~1x)
         if (surfaceRendering && android.os.Build.VERSION.SDK_INT >= 23) {
             format.setInteger(android.media.MediaFormat.KEY_PRIORITY, 1)
-            format.setInteger(android.media.MediaFormat.KEY_OPERATING_RATE, 120)
+            format.setInteger(android.media.MediaFormat.KEY_OPERATING_RATE, 240)
         }
-        decoder.codec.configure(format, surface, null, 0)
+        try {
+            decoder.codec.configure(format, surface, null, 0)
+        } catch (e: Exception) {
+            // Máy không nhận operating-rate cao: cấu hình lại ở mức thường
+            decoder.codec.reset()
+            if (android.os.Build.VERSION.SDK_INT >= 23) {
+                format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                format.setInteger(MediaFormat.KEY_OPERATING_RATE, 30)
+            }
+            decoder.codec.configure(format, surface, null, 0)
+        }
         decoder.codec.start()
     }
 

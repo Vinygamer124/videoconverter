@@ -461,6 +461,12 @@ class ConvertService : Service() {
             val video = com.otaliastudios.transcoder.strategy.DefaultVideoStrategy.Builder()
                 .mimeType(j.mime).bitRate(br.toLong()).frameRate(fps).keyFrameInterval(1f).build()
             VLog.add(j.logFile, "Transcoder: mime=${j.mime} bitrate=$br fps tối đa=$fps")
+            // Không cắt / đổi tốc độ và tiếng đã là AAC: chép thẳng, khỏi giải mã rồi mã hoá lại
+            if (segs == null && canCopyAudio(j.uri)) {
+                b.setAudioTrackStrategy(com.otaliastudios.transcoder.strategy.PassThroughTrackStrategy())
+                VLog.add(j.logFile, "Transcoder: chép thẳng tiếng AAC")
+            }
+            var lastUi = 0L
             hw2Task = b.setVideoTrackStrategy(video)
                 .setListenerHandler(main)
                 .setListener(object : com.otaliastudios.transcoder.TranscoderListener {
@@ -469,7 +475,7 @@ class ConvertService : Service() {
                         val now = SystemClock.elapsedRealtime()
                         j.progress = (progress * 100).toInt().coerceIn(0, 99)
                         j.eta.push((now - j.t0) / 1000.0, progress); j.eta.tick(now)
-                        update(j)
+                        if (now - lastUi >= 500) { lastUi = now; update(j) }
                     }
                     override fun onTranscodeCompleted(successCode: Int) {
                         if (runId != my) return
@@ -486,6 +492,17 @@ class ConvertService : Service() {
                 }).transcode()
             CrashGuard.mark(this, j.mime)
         } catch (e: Throwable) { failed(e) }
+    }
+
+    private fun canCopyAudio(uri: Uri): Boolean {
+        val ex = android.media.MediaExtractor()
+        return try {
+            ex.setDataSource(this, uri, null)
+            val f = (0 until ex.trackCount).map { ex.getTrackFormat(it) }
+                .firstOrNull { it.getString(android.media.MediaFormat.KEY_MIME)?.startsWith("audio/") == true }
+            f != null && f.getString(android.media.MediaFormat.KEY_MIME) == "audio/mp4a-latm" &&
+                f.containsKey(android.media.MediaFormat.KEY_MAX_INPUT_SIZE)
+        } catch (_: Exception) { false } finally { ex.release() }
     }
 
     // Cắt từng đoạn, đổi tốc độ rồi nối lại
