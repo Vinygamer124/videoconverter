@@ -36,4 +36,7 @@ dependencies {
     implementation("androidx.media3:media3-common:1.6.1")
     implementation("androidx.media3:media3-decoder:1.6.1")
     implementation("com.google.guava:guava:32.1.3-android")
+    // Cho mã nguồn deepmedia/Transcoder 0.11.2 nằm trong app
+    implementation("com.otaliastudios.opengl:egloo:0.6.1")
+    implementation("androidx.annotation:annotation:1.8.2")
 }

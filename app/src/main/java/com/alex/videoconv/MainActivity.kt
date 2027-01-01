@@ -237,7 +237,7 @@ class MainActivity : ComponentActivity() {
     private fun fmtNum(d: Double) = if (d == Math.floor(d)) d.toLong().toString() else d.toString()
 
     private fun newJob(u: Uri) = Job(u, nameOf(u), codecs[codecIdx].second, speedIdx == 1, outDir, delOrig).also {
-        it.enc = encIdx; it.keepTime = keepTime; it.level = levelIdx; it.capMbps = capMbps; it.targetMb = targetMb; it.fps = fpsCap
+        it.enc = encIdx; it.hw2 = prefs.getBoolean("hw2", false); it.keepTime = keepTime; it.level = levelIdx; it.capMbps = capMbps; it.targetMb = targetMb; it.fps = fpsCap
         it.autoMbps = autoMbps; it.sameDir = sameDir
     }
 
@@ -606,6 +606,9 @@ class MainActivity : ComponentActivity() {
 
         body.addView(section("Bộ mã hoá"), lp(top = 18))
         body.addView(seg(listOf("Phần cứng", "Phần mềm", "libaom", "SVT-AV1"), when { encIdx == 1 -> 0; encIdx < 3 -> 1; else -> encIdx - 1 }) { encIdx = when (it) { 0 -> 1; 1 -> 0; else -> it + 1 }; prefs.edit().putInt("enc", encIdx).apply() }, lp(top = 8))
+        body.addView(switchRow("Phần cứng 2 (Transcoder)", "Chỉ áp dụng khi chọn Phần cứng, codec H.264 hoặc H.265", prefs.getBoolean("hw2", false)) { _, on ->
+            prefs.edit().putBoolean("hw2", on).apply()
+        }, lp(top = 8))
         hwTv = tv("", 12.5f, cMu); swTv = tv("", 12.5f, cMu); aomTv = tv("", 12.5f, cMu); svtTv = tv("", 12.5f, cMu)
         body.addView(hwTv, lp(top = 8)); body.addView(swTv, lp(top = 2)); body.addView(aomTv, lp(top = 2)); body.addView(svtTv, lp(top = 2))
 
@@ -689,7 +692,7 @@ class MainActivity : ComponentActivity() {
         } else {
             ConvertService.jobs.filter { it.state == St.WAIT }.forEach {   // áp cài đặt hiện tại cho các file đang chờ
                 it.mime = codecs[codecIdx].second; it.fast = speedIdx == 1; it.outDir = outDir; it.deleteOriginal = delOrig && it.segs == null
-                it.enc = encIdx; it.keepTime = keepTime; it.level = levelIdx; it.capMbps = capMbps; it.targetMb = targetMb; it.fps = fpsCap
+                it.enc = encIdx; it.hw2 = prefs.getBoolean("hw2", false); it.keepTime = keepTime; it.level = levelIdx; it.capMbps = capMbps; it.targetMb = targetMb; it.fps = fpsCap
                 it.autoMbps = autoMbps; it.sameDir = sameDir
             }
             ConvertService.active = true

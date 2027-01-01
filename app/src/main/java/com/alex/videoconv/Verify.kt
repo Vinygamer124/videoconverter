@@ -40,7 +40,7 @@ object Verify {
             if (file != null) r.setDataSource(file.absolutePath) else r.setDataSource(ctx, uri!!)
             val d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
             VLog.probe(ctx, exp.log, "kết quả", uri, file)
-            val green = if (d > 0 && (exp.hw || exp.log != null)) greenFrames(ctx, r, d, exp.src) else emptyList()
+            val green = if (d > 0 && exp.hw) greenFrames(ctx, r, d, exp.src) else emptyList()
             VLog.add(exp.log, "Kiểm tra: thời lượng ${d}ms (mong đợi ${exp.durMs}ms), khung xanh tại (ms): $green")
             if (d <= 0) Result("không đọc được thời lượng", null)
             else if (exp.hw && green.isNotEmpty()) Result("khung hình bị xanh lá", null)

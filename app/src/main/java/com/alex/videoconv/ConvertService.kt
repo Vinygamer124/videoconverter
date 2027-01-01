@@ -56,6 +56,7 @@ class Job(
     @Volatile var verifying = false
     var tCreate = 0L; var tMod = 0L
     var logFile: File? = null
+    var hw2 = false             // dùng deepmedia/Transcoder khi chọn phần cứng
     var savePct = 0; var saveEta = -1.0; var saveSpeed = 0.0
     val eta = Eta()
     val szp = SizePred()
@@ -97,6 +98,7 @@ class ConvertService : Service() {
     private val main = Handler(Looper.getMainLooper())
     private var current: Job? = null
     private var transformer: Transformer? = null
+    private var hw2Task: java.util.concurrent.Future<Void>? = null
     private var ffSession: FFmpegSession? = null
     private var tmpFile: File? = null
     private var fileTmp: File? = null      // file tạm ghi thẳng trong thư mục đích (chế độ toàn bộ file)
@@ -188,7 +190,7 @@ class ConvertService : Service() {
     // ---------- Dừng / kết thúc ----------
     private fun stopAll() {
         runId++
-        transformer?.cancel(); transformer = null; cancelFfmpeg()
+        transformer?.cancel(); hw2Task?.cancel(true); transformer = null; cancelFfmpeg()
         current?.let { if (it.state == St.RUN || it.state == St.SAVE) it.reset() }
         discardOutput()
         current = null; active = false
@@ -343,6 +345,7 @@ class ConvertService : Service() {
 
         VLog.add(j.logFile, "Đường xử lý: ${if (useFf) "FFmpeg (phần mềm)" else "Media3 Transformer"} · bitrate=$br ghi trực tiếp=${direct || fileTmp != null} giải mã phần mềm=$forceSwDec")
         if (useFf) { startFfmpeg(j, br, outPath, my); return }
+        if (j.hw2 && j.enc == 1 && j.mime != MimeTypes.VIDEO_AV1) { startTranscoder(j, br, outPath, my); return }
 
         val chk = curChk
         val vb = VideoEncoderSettings.Builder().setBitrate(br)
@@ -429,6 +432,61 @@ class ConvertService : Service() {
     }
 
 
+    // Đường "Phần cứng 2": giải mã + OpenGL + mã hoá bằng deepmedia/Transcoder
+    private fun startTranscoder(j: Job, br: Int, outPath: String, my: Int) {
+        val wasDirect = direct
+        val part = fileTmp; val fin = fileFin; val tmp = tmpFile
+        fun failed(e: Throwable) {
+            hw2Task = null
+            VLog.add(j.logFile, "Transcoder LỖI\n" + android.util.Log.getStackTraceString(e))
+            fallbackSw(j, "Transcoder: ${e.message ?: e.javaClass.simpleName}")
+        }
+        try {
+            val segs = j.segs
+            if (segs != null && segs.any { Math.abs(it.sp - segs[0].sp) > 0.001f })
+                throw IllegalStateException("chưa hỗ trợ mỗi đoạn một tốc độ khác nhau")
+            val b = com.otaliastudios.transcoder.Transcoder.into(outPath)
+            fun source() = com.otaliastudios.transcoder.source.UriDataSource(this, j.uri)
+            if (segs == null) b.addDataSource(source())
+            else {
+                val endUs = (j.durSecSrc * 1_000_000).toLong()
+                segs.forEach { c ->
+                    b.addDataSource(
+                        if (c.e * 1000 >= endUs - 80_000) com.otaliastudios.transcoder.source.ClipDataSource(source(), c.s * 1000)
+                        else com.otaliastudios.transcoder.source.ClipDataSource(source(), c.s * 1000, c.e * 1000))
+                }
+                if (Math.abs(segs[0].sp - 1f) > 0.001f) b.setSpeed(segs[0].sp)
+            }
+            val fps = outFpsOf(j).let { if (it >= 1.0) Math.round(it).toInt() else 30 }
+            val video = com.otaliastudios.transcoder.strategy.DefaultVideoStrategy.Builder()
+                .mimeType(j.mime).bitRate(br.toLong()).frameRate(fps).keyFrameInterval(1f).build()
+            VLog.add(j.logFile, "Transcoder: mime=${j.mime} bitrate=$br fps tối đa=$fps")
+            hw2Task = b.setVideoTrackStrategy(video)
+                .setListenerHandler(main)
+                .setListener(object : com.otaliastudios.transcoder.TranscoderListener {
+                    override fun onTranscodeProgress(progress: Double) {
+                        if (runId != my || progress < 0) return
+                        val now = SystemClock.elapsedRealtime()
+                        j.progress = (progress * 100).toInt().coerceIn(0, 99)
+                        j.eta.push((now - j.t0) / 1000.0, progress); j.eta.tick(now)
+                        update(j)
+                    }
+                    override fun onTranscodeCompleted(successCode: Int) {
+                        if (runId != my) return
+                        hw2Task = null
+                        CrashGuard.clear(this@ConvertService)
+                        VLog.add(j.logFile, "Transcoder xong, mã $successCode")
+                        if (wasDirect) completeDirect(j, my)
+                        else if (part != null && fin != null) completeFile(j, part, fin, my)
+                        else saveFromTmp(j, tmp!!, my)
+                    }
+                    override fun onTranscodeCanceled() {}
+                    override fun onTranscodeFailed(exception: Throwable) { if (runId == my) failed(exception) }
+                }).transcode()
+            CrashGuard.mark(this, j.mime)
+        } catch (e: Throwable) { failed(e) }
+    }
+
     // Cắt từng đoạn, đổi tốc độ rồi nối lại
     private fun editFilter(segs: List<Clip>, audio: Boolean, even: String): String {
         val f = StringBuilder()
@@ -453,19 +511,32 @@ class ConvertService : Service() {
     private fun startFfmpeg(j: Job, br: Int, outPath: String, my: Int) {
         val wasTmp = tmpFile; val part = fileTmp; val fin = fileFin
         val outFps = outFpsOf(j)
-        val args = mutableListOf("-hide_banner", "-nostdin", "-y",
-            "-i", FFmpegKitConfig.getSafParameterForRead(this, j.uri))
+        val args = mutableListOf("-hide_banner", "-nostdin", "-y")
         val even = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-        val segs = j.segs
+        var segs = j.segs
+        val only = segs?.singleOrNull()?.takeIf { Math.abs(it.sp - 1f) < 0.001f }
+        if (only != null) {
+            args += listOf("-ss", (only.s / 1000.0).toString(), "-t", ((only.e - only.s) / 1000.0).toString())
+            segs = null
+        }
+        args += listOf("-i", FFmpegKitConfig.getSafParameterForRead(this, j.uri))
         if (segs == null) args += listOf("-map", "0:v:0", "-map", "0:a:0?", "-vf", even)
         else args += listOf("-filter_complex", editFilter(segs, j.hasAudio, even), "-map", "[v]") +
             (if (j.hasAudio) listOf("-map", "[a]") else emptyList())
         args += listOf("-sn", "-dn", "-map_metadata", "0",
             "-c:v", if (j.mime == MimeTypes.VIDEO_H265) "libx265" else "libx264",
-            "-preset", if (j.fast) "superfast" else "veryfast", "-pix_fmt", "yuv420p",
-            "-b:v", br.toString(), "-maxrate", (br * 3L / 2).toString(), "-bufsize", (br * 3L).toString())
+            "-preset", if (j.fast) "superfast" else "veryfast", "-pix_fmt", "yuv420p")
+        if (j.targetMb <= 0 && j.capMbps <= 0) {
+            val crf = (if (j.mime == MimeTypes.VIDEO_H265) intArrayOf(22, 25, 28) else intArrayOf(19, 21, 24))[j.level.coerceIn(0, 2)]
+            args += listOf("-crf", crf.toString())
+        } else args += listOf("-b:v", br.toString(), "-maxrate", (br * 3L / 2).toString(), "-bufsize", (br * 3L).toString())
         if (j.fps > 0 && outFps == j.fps) args += listOf("-fpsmax", j.fps.toString())
-        if (j.mime == MimeTypes.VIDEO_H265) args += listOf("-tag:v", "hvc1")
+        if (j.mime == MimeTypes.VIDEO_H265) {
+            // Video VFR (quay màn hình, 90k tbr) / sau concat không có FPS rõ ràng -> x265 tưởng FPS cực lớn,
+            // chia mỗi khung vài bit và kẹt ở q=51. Báo FPS thật cho bộ điều khiển bitrate (không đổi mốc thời gian khung hình).
+            val rcFps = if (outFps in 1.0..240.0) Math.round(outFps) else 30L
+            args += listOf("-tag:v", "hvc1", "-x265-params", "fps=$rcFps")
+        }
         args += listOf("-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-f", "mp4", outPath)
         val totalMs = j.durSec * 1000.0
         VLog.add(j.logFile, "FFmpeg args: " + args.joinToString(" "))
@@ -974,7 +1045,7 @@ class ConvertService : Service() {
     override fun onDestroy() {
         Thermal.stop()
         runId++
-        transformer?.cancel(); cancelFfmpeg(); discardOutput(); active = false
+        transformer?.cancel(); hw2Task?.cancel(true); cancelFfmpeg(); discardOutput(); active = false
         wake?.takeIf { it.isHeld }?.release(); super.onDestroy()
     }
 }
