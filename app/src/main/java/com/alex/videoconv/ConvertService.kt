@@ -353,11 +353,14 @@ class ConvertService : Service() {
         // AV1: không ép operating-rate/priority vì một số encoder AV1 xử lý sai và làm app dừng đột ngột
         // Mặc định TẮT: operating-rate tối đa + priority 1 làm encoder phần cứng của một số máy (Samsung/Exynos) xuất khung xanh lá đặc
         // khi quay màn hình (VFR). Đặt USE_PERF_PARAMS = true nếu muốn thử lại để encode nhanh hơn.
-        if (USE_PERF_PARAMS && j.mime != MimeTypes.VIDEO_AV1) {
+        // Media3 TỰ đặt operating-rate tối đa + priority=1 nếu app không nói gì (xem log ACodec), nên phải tắt rõ ràng bằng RATE_UNSET
+        if (!USE_PERF_PARAMS && j.mime != MimeTypes.VIDEO_AV1) {
             try {
+                val unset = VideoEncoderSettings::class.java.getField("RATE_UNSET").getInt(null)
                 vb.javaClass.getMethod("setEncoderPerformanceParameters", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-                    .invoke(vb, Short.MAX_VALUE.toInt(), 1)
-            } catch (_: Throwable) {}
+                    .invoke(vb, unset, unset)
+                VLog.add(j.logFile, "Đã tắt operating-rate/priority mặc định của Media3")
+            } catch (e: Throwable) { VLog.add(j.logFile, "Không tắt được operating-rate/priority: $e") }
         }
         val defEnc = DefaultEncoderFactory.Builder(this)
             .setEnableFallback(false)
